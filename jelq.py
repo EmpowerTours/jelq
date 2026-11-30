@@ -105,8 +105,9 @@ def _norm(d: Decimal) -> Decimal:
 
 
 def _fmt(d: Decimal) -> str:
-    """Plain decimal text, never exponent form (str() would give 1E+3)."""
-    return format(d, "f")
+    """Plain decimal text, never exponent form (str() alone would give 1E+3)."""
+    s = str(d)  # fast path: plain for ordinary numbers
+    return format(d, "f") if "E" in s else s
 
 
 def _parse_number(text: str) -> Decimal:
@@ -204,38 +205,36 @@ def equal(a: Value, b: Value) -> bool:
     return a == b
 
 
+_encode_str = json.encoder.encode_basestring  # C implementation; same text as json.dumps(s, ensure_ascii=False)
+_LITERALS = {None: "null", True: "true", False: "false"}
+
+
 def _encode(v: Value, out: list[str], sort_keys: bool) -> None:
-    if v is None:
-        out.append("null")
-    elif v is True:
-        out.append("true")
-    elif v is False:
-        out.append("false")
+    t = type(v)
+    if t is str:
+        out.append(_encode_str(v))
+    elif t is Decimal:
+        # Grouping keys: numerically equal numbers (1, 1.0, 1.00) share one canonical text.
+        out.append(_fmt(_C.normalize(v)) if sort_keys else _fmt(v))
+    elif t is dict:
+        out.append("{")
+        first = True
+        for k in sorted(v) if sort_keys else v:
+            out.append(_encode_str(k) + ":" if first else "," + _encode_str(k) + ":")
+            first = False
+            _encode(v[k], out, sort_keys)
+        out.append("}")
+    elif t is list:
+        out.append("[")
+        for i, x in enumerate(v):
+            if i:
+                out.append(",")
+            _encode(x, out, sort_keys)
+        out.append("]")
+    elif v is None or t is bool:
+        out.append(_LITERALS[v])
     else:
-        t = type(v)
-        if t is Decimal:
-            # Grouping keys: numerically equal numbers (1, 1.0, 1.00) share one canonical text.
-            out.append(_fmt(_C.normalize(v)) if sort_keys else _fmt(v))
-        elif t is str:
-            out.append(json.dumps(v, ensure_ascii=False))
-        elif t is list:
-            out.append("[")
-            for i, x in enumerate(v):
-                if i:
-                    out.append(",")
-                _encode(x, out, sort_keys)
-            out.append("]")
-        elif t is dict:
-            out.append("{")
-            for i, k in enumerate(sorted(v) if sort_keys else v):
-                if i:
-                    out.append(",")
-                out.append(json.dumps(k, ensure_ascii=False))
-                out.append(":")
-                _encode(v[k], out, sort_keys)
-            out.append("}")
-        else:
-            typeof(v)  # raises
+        typeof(v)  # raises
 
 
 def _canon(v: Value) -> str:
