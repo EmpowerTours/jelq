@@ -19,6 +19,11 @@ classifiers = [
     "Topic :: Utilities",
 ]
 
+[project.urls]
+Repository = "https://github.com/EmpowerTours/jelq"
+Specification = "https://github.com/EmpowerTours/jelq/blob/main/SPEC.md"
+"For jq users" = "https://github.com/EmpowerTours/jelq/blob/main/docs/jq-users.md"
+
 [project.scripts]
 jelq = "jelq:cli"
 
