@@ -40,6 +40,7 @@ BUILTINS = {
     "keys": 1,
     "has": 2,
     "type": 1,
+    "shift": 2,
     "test": 2,
     "split": 2,
     "join": 2,

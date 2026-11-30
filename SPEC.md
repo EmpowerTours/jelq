@@ -118,6 +118,7 @@ Builtins (fixed arity; there are no user-defined functions):
 | `num(x)` | number → itself · String holding a JSON number or `0x…` hex → its exact value (`num("0.10")`) |
 | `round(x, n)` | **explicit rounding** to `n` decimal places (n an integer, may be negative), half to even |
 | `div(a, b, n)` | **explicit rounded division**: a/b rounded once to `n` places, half to even (`div(2, 3, 2) = 0.67`) |
+| `shift(x, n)` | x · 10ⁿ exactly: moves the decimal point (`shift(.wei, -18)` = MON). n an integer within ±10000 |
 | `str(x)` | number → plain decimal String · String → itself |
 | `hex(x)` | integer ≥ 0 → `"0x…"` |
 | `abs(x)` | number → \|x\| |

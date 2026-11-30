@@ -290,6 +290,15 @@ def test_div_matches_fraction_half_even_oracle() -> None:
         assert Fraction(str(got)) == want, (a, b, k)
 
 
+def test_shift_moves_the_decimal_point_exactly() -> None:
+    assert encode_record(run("shift(., -18)", "1234567890123456789012")[0]) == "1234.567890123456789012"
+    assert encode_record(run("shift(., 6)", "1.5")[0]) == "1500000"
+    big = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+    assert run("shift(shift(., -18), 18) == .", big) == [True]
+    raises(lambda: run("shift(1, 1.5)", "null"), "expects an integer")
+    raises(lambda: run("shift(1, 10001)", "null"), "within")
+
+
 def test_integer_only_builtins_reject_fractions() -> None:
     raises(lambda: run("hex(.)", "1.5"), "expects an integer")
     raises(lambda: run("int(.)", "1.5"), "expects an integer")

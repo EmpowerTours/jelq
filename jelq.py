@@ -538,6 +538,7 @@ _BUILTINS: dict[str, tuple[int, Callable[..., Value]]] = {
     "int": (1, _b_int),
     "num": (1, _b_num),
     "round": (2, _b_round),
+    "shift": (2, lambda x, n: _norm(_C.scaleb(_need(x, "number", "shift()"), _places(n, "shift()")))),
     "div": (3, _b_div),
     "str": (1, _b_str),
     "hex": (1, _b_hex),
@@ -1168,7 +1169,7 @@ stages (joined with |>):
   sum(e)  count  min(e)  max(e)  [by KEY]
 
 builtins:
-  {"  ".join(f"{n}()" for n in ("int", "num", "str", "hex", "abs", "round", "div", "length", "keys", "has", "type"))}
+  {"  ".join(f"{n}()" for n in ("int", "num", "str", "hex", "abs", "round", "div", "shift", "length", "keys", "has", "type"))}
   {"  ".join(f"{n}()" for n in ("test", "split", "join", "startswith", "endswith", "lower", "upper", "fromdate", "todate"))}
 
 numbers: 0.1 + 0.2 = 0.3 exactly. a / b is exact or an error (1/3 has no exact
