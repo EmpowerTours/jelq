@@ -16,6 +16,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 
 import random
 import time
@@ -662,6 +663,22 @@ def test_cli_program_file_and_caret() -> None:
         assert err.returncode == 2
         assert "line 2, column 12" in err.stderr
         assert "  |> map(.a +)\n             ^" in err.stderr
+
+
+def test_fuzz_smoke() -> None:
+    """A short deterministic run of tests/fuzz.py; long campaigns run it directly."""
+    import fuzz
+
+    assert fuzz.main(["300", "7"]) == 0
+
+
+def test_examples() -> None:
+    """examples/README.md is generated from examples.json; expected values come from a Python oracle."""
+    examples = json.loads((ROOT / "examples" / "examples.json").read_text())
+    for ex in examples:
+        out = _cli(ex["program"], str(ROOT / "examples" / ex["file"]))
+        assert out.returncode == 0, (ex["title"], out.stderr)
+        assert out.stdout.splitlines() == ex["expected"], ex["title"]
 
 
 if __name__ == "__main__":

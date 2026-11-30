@@ -1,0 +1,8 @@
+{"ts": "2026-11-30T10:00:09.434Z", "level": "warn", "msg": "cache warm"}
+{"ts": "2026-11-30T10:07:20.299Z", "level": "warn", "msg": "RPC timeout"}
+{"ts": "2026-11-30T10:14:21.102Z", "level": "warn", "msg": "cache warm"}
+{"ts": "2026-11-30T10:21:49.630Z", "level": "error", "msg": "RPC timeout"}
+{"ts": "2026-11-30T10:28:44.082Z", "level": "info", "msg": "payout sent to 0xb0b"}
+{"ts": "2026-11-30T10:35:36.198Z", "level": "error", "msg": "payout FAILED: nonce too low"}
+{"ts": "2026-11-30T10:42:12.364Z", "level": "warn", "msg": "payout sent to 0xb0b"}
+{"ts": "2026-11-30T10:49:21.044Z", "level": "warn", "msg": "RPC timeout"}

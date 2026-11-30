@@ -1,0 +1,80 @@
+[
+ {
+  "title": "Wei received per address (successful transfers only)",
+  "file": "transfers.ndjson",
+  "program": "filter(.status == \"ok\") |> sum(int(.value)) by .to",
+  "expected": [
+   "{\"key\":\"0x00000000000000000000000000000000000a11ce\",\"value\":17218350805672580602758}",
+   "{\"key\":\"0x0000000000000000000000000000000000000ca7\",\"value\":11163075179007162124881}",
+   "{\"key\":\"0x0000000000000000000000000000000000000b0b\",\"value\":5665550155293008406979}"
+  ]
+ },
+ {
+  "title": "The same totals in MON, exact to the wei",
+  "file": "transfers.ndjson",
+  "program": "filter(.status == \"ok\") |> sum(int(.value)) by .to |> map({to: .key, mon: .value / 1e18})",
+  "expected": [
+   "{\"to\":\"0x00000000000000000000000000000000000a11ce\",\"mon\":17218.350805672580602758}",
+   "{\"to\":\"0x0000000000000000000000000000000000000ca7\",\"mon\":11163.075179007162124881}",
+   "{\"to\":\"0x0000000000000000000000000000000000000b0b\",\"mon\":5665.550155293008406979}"
+  ]
+ },
+ {
+  "title": "Revenue per product from decimal prices",
+  "file": "orders.ndjson",
+  "program": "sum(.price * .qty) by .sku",
+  "expected": [
+   "{\"key\":\"cap\",\"value\":21040.98}",
+   "{\"key\":\"tee\",\"value\":4960.59}",
+   "{\"key\":\"mug\",\"value\":79.75}"
+  ]
+ },
+ {
+  "title": "Total revenue as integer cents",
+  "file": "orders.ndjson",
+  "program": "sum(.price * .qty) |> map(int(. * 100))",
+  "expected": [
+   "2608132"
+  ]
+ },
+ {
+  "title": "Average order value, rounded to cents only here (half to even)",
+  "file": "orders.ndjson",
+  "program": "acc {n: $acc.n + 1, sum: $acc.sum + .price * .qty} with {n: 0, sum: 0} |> map(div(.sum, .n, 2))",
+  "expected": [
+   "2608.13"
+  ]
+ },
+ {
+  "title": "Orders placed on or after Nov 15 (UTC)",
+  "file": "orders.ndjson",
+  "program": "filter(fromdate(.at) >= fromdate(\"2026-11-15T00:00:00Z\")) |> map(.id)",
+  "expected": [
+   "\"ord-5\"",
+   "\"ord-6\"",
+   "\"ord-7\"",
+   "\"ord-8\"",
+   "\"ord-9\""
+  ]
+ },
+ {
+  "title": "Payout-related log lines with exact millisecond timestamps",
+  "file": "events.ndjson",
+  "program": "filter(test(lower(.msg), \"payout\")) |> map({at: fromdate(.ts), level: .level})",
+  "expected": [
+   "{\"at\":1796034524.082,\"level\":\"info\"}",
+   "{\"at\":1796034936.198,\"level\":\"error\"}",
+   "{\"at\":1796035332.364,\"level\":\"warn\"}"
+  ]
+ },
+ {
+  "title": "Running quantity total, first three refinements",
+  "file": "orders.ndjson",
+  "program": "scan $acc + .qty with 0 |> take(3)",
+  "expected": [
+   "8",
+   "10",
+   "13"
+  ]
+ }
+]
