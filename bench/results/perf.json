@@ -1,0 +1,231 @@
+{
+ "n": 1000000,
+ "size_mb": 131.8891,
+ "machine": "Intel(R) Core(TM) i7-10510U CPU @ 1.80GHz",
+ "runs": [
+  {
+   "program": "filter+project",
+   "tool": "jelq",
+   "wall_s": 9.251257939002244,
+   "walls": [
+    9.251257939002244,
+    9.912487137014978,
+    9.156213401991408
+   ],
+   "peak_rss_mb": 14.25,
+   "correct": true,
+   "cmd": "filter(.amount > 500000000000000000000000) |> map({id: .id, amount: .amount})"
+  },
+  {
+   "program": "filter+project",
+   "tool": "jq-1.7",
+   "wall_s": 4.084117783000693,
+   "walls": [
+    4.098323743004585,
+    4.076182435004739,
+    4.084117783000693
+   ],
+   "peak_rss_mb": 3.25,
+   "correct": true,
+   "cmd": "select(.amount > 500000000000000000000000) | {id, amount}"
+  },
+  {
+   "program": "filter+project",
+   "tool": "jq-1.8.2",
+   "wall_s": 4.477980057999957,
+   "walls": [
+    4.630480396997882,
+    4.477980057999957,
+    4.39624466598616
+   ],
+   "peak_rss_mb": 2.375,
+   "correct": true,
+   "cmd": "select(.amount > 500000000000000000000000) | {id, amount}"
+  },
+  {
+   "program": "filter+project",
+   "tool": "gojq-0.12.20",
+   "wall_s": 8.384298704972025,
+   "walls": [
+    7.990227525995579,
+    8.384298704972025,
+    8.70956107598613
+   ],
+   "peak_rss_mb": 12.12890625,
+   "correct": true,
+   "cmd": "select(.amount > 500000000000000000000000) | {id, amount}"
+  },
+  {
+   "program": "filter+project",
+   "tool": "jaq-3.2.0",
+   "wall_s": 4.855479641002603,
+   "walls": [
+    4.855479641002603,
+    4.757131599006243,
+    4.87883975499426
+   ],
+   "peak_rss_mb": 136.03515625,
+   "correct": true,
+   "cmd": "select(.amount > 500000000000000000000000) | {id, amount}"
+  },
+  {
+   "program": "streamed sum",
+   "tool": "jelq",
+   "wall_s": 4.202495136007201,
+   "walls": [
+    4.210045651998371,
+    4.137402211024892,
+    4.202495136007201
+   ],
+   "peak_rss_mb": 14.25,
+   "correct": true,
+   "cmd": "sum(.amount)"
+  },
+  {
+   "program": "streamed sum",
+   "tool": "jq-1.7",
+   "wall_s": 3.395262783014914,
+   "walls": [
+    3.395262783014914,
+    3.378697308973642,
+    3.4911861720029265
+   ],
+   "peak_rss_mb": 3.25,
+   "correct": false,
+   "cmd": "reduce inputs as $x (0; . + $x.amount)"
+  },
+  {
+   "program": "streamed sum",
+   "tool": "jq-1.8.2",
+   "wall_s": 3.810785367997596,
+   "walls": [
+    4.006583145004697,
+    3.810785367997596,
+    3.7387761939899065
+   ],
+   "peak_rss_mb": 2.375,
+   "correct": false,
+   "cmd": "reduce inputs as $x (0; . + $x.amount)"
+  },
+  {
+   "program": "streamed sum",
+   "tool": "gojq-0.12.20",
+   "wall_s": 5.030133101012325,
+   "walls": [
+    5.439404464006657,
+    4.885110278992215,
+    5.030133101012325
+   ],
+   "peak_rss_mb": 12.1796875,
+   "correct": true,
+   "cmd": "reduce inputs as $x (0; . + $x.amount)"
+  },
+  {
+   "program": "streamed sum",
+   "tool": "jaq-3.2.0",
+   "wall_s": 2.045630025997525,
+   "walls": [
+    2.04786813800456,
+    1.9928235849947669,
+    2.045630025997525
+   ],
+   "peak_rss_mb": 136.28125,
+   "correct": true,
+   "cmd": "reduce inputs as $x (0; . + $x.amount)"
+  },
+  {
+   "program": "grouped sum (1000 keys)",
+   "tool": "jelq",
+   "wall_s": 7.027986135013634,
+   "walls": [
+    6.926502672024071,
+    7.027986135013634,
+    7.110208282014355
+   ],
+   "peak_rss_mb": 14.625,
+   "correct": true,
+   "cmd": "sum(.amount) by .acct"
+  },
+  {
+   "program": "grouped sum (1000 keys)",
+   "tool": "jq-1.7",
+   "wall_s": 8.361768464994384,
+   "walls": [
+    8.297446440992644,
+    8.648614878009539,
+    8.361768464994384
+   ],
+   "peak_rss_mb": 3.25,
+   "correct": false,
+   "cmd": "reduce inputs as $x ({}; .[$x.acct] += $x.amount)"
+  },
+  {
+   "program": "grouped sum (1000 keys)",
+   "tool": "jq-1.8.2",
+   "wall_s": 10.246492334990762,
+   "walls": [
+    10.246492334990762,
+    10.141457577992696,
+    12.910406399983913
+   ],
+   "peak_rss_mb": 2.375,
+   "correct": false,
+   "cmd": "reduce inputs as $x ({}; .[$x.acct] += $x.amount)"
+  },
+  {
+   "program": "grouped sum (1000 keys)",
+   "tool": "gojq-0.12.20",
+   "wall_s": 113.83728925301693,
+   "walls": [
+    84.44475458399393,
+    150.27297260498744,
+    113.83728925301693
+   ],
+   "peak_rss_mb": 20.9453125,
+   "correct": true,
+   "cmd": "reduce inputs as $x ({}; .[$x.acct] += $x.amount)"
+  },
+  {
+   "program": "grouped sum (1000 keys)",
+   "tool": "jaq-3.2.0",
+   "wall_s": 5.0846153069869615,
+   "walls": [
+    5.097940298001049,
+    5.0846153069869615,
+    4.966859852022026
+   ],
+   "peak_rss_mb": 138.03125,
+   "correct": true,
+   "cmd": "reduce inputs as $x ({}; .[$x.acct] += $x.amount)"
+  }
+ ],
+ "rss_scaling": {
+  "jelq": [
+   14.25,
+   14.25
+  ],
+  "jq-1.7": [
+   3.25,
+   3.25
+  ],
+  "jq-1.8.2": [
+   2.375,
+   2.375
+  ],
+  "gojq-0.12.20": [
+   11.70703125,
+   12.1796875
+  ],
+  "jaq-3.2.0": [
+   25.03125,
+   136.28125
+  ]
+ },
+ "first_output_s": {
+  "jelq": 0.0005584050086326897,
+  "jq-1.8.2": null,
+  "jq-1.8.2 --unbuffered": 0.00042140402365475893,
+  "gojq-0.12.20": 0.0006892059755045921,
+  "jaq-3.2.0": 0.00043470397940836847
+ }
+}

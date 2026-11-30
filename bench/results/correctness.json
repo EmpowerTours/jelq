@@ -1,0 +1,1010 @@
+[
+ {
+  "case": "passthrough 2^53+1",
+  "why": "snowflake / tx IDs printed unchanged",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": ".id",
+    "exit": 0,
+    "stdout": "9007199254740993",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".id",
+    "exit": 0,
+    "stdout": "9007199254740993",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.8.2": {
+    "program": ".id",
+    "exit": 0,
+    "stdout": "9007199254740993",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "gojq-0.12.20": {
+    "program": ".id",
+    "exit": 0,
+    "stdout": "9007199254740993",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": ".id",
+    "exit": 0,
+    "stdout": "9007199254740993",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "compare 2^53+1 > 2^53",
+  "why": "filtering on large IDs or amounts",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": ".a > 9007199254740992",
+    "exit": 0,
+    "stdout": "true",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".a > 9007199254740992",
+    "exit": 0,
+    "stdout": "true",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.8.2": {
+    "program": ".a > 9007199254740992",
+    "exit": 0,
+    "stdout": "true",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "gojq-0.12.20": {
+    "program": ".a > 9007199254740992",
+    "exit": 0,
+    "stdout": "true",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": ".a > 9007199254740992",
+    "exit": 0,
+    "stdout": "true",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "equality of neighbouring IDs",
+  "why": "dedupe / join on snowflake IDs",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": ".a == .b",
+    "exit": 0,
+    "stdout": "false",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".a == .b",
+    "exit": 0,
+    "stdout": "false",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.8.2": {
+    "program": ".a == .b",
+    "exit": 0,
+    "stdout": "false",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "gojq-0.12.20": {
+    "program": ".a == .b",
+    "exit": 0,
+    "stdout": "false",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": ".a == .b",
+    "exit": 0,
+    "stdout": "false",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "add 1 to 2^53+1",
+  "why": "any arithmetic on a large ID or counter",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": ".a + 1",
+    "exit": 0,
+    "stdout": "9007199254740994",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".a + 1",
+    "exit": 0,
+    "stdout": "9007199254740992",
+    "outcome": "WRONG",
+    "detail": "got 9007199254740992"
+   },
+   "jq-1.8.2": {
+    "program": ".a + 1",
+    "exit": 0,
+    "stdout": "9007199254740992",
+    "outcome": "WRONG",
+    "detail": "got 9007199254740992"
+   },
+   "gojq-0.12.20": {
+    "program": ".a + 1",
+    "exit": 0,
+    "stdout": "9007199254740994",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": ".a + 1",
+    "exit": 0,
+    "stdout": "9007199254740994",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "streamed sum of 3 x (10^18+1) wei",
+  "why": "summing wei amounts across records",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": "sum(.v)",
+    "exit": 0,
+    "stdout": "3000000000000000003",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": "reduce inputs as $x (0; . + $x.v)",
+    "exit": 0,
+    "stdout": "3e+18",
+    "outcome": "WRONG",
+    "detail": "got 3e+18"
+   },
+   "jq-1.8.2": {
+    "program": "reduce inputs as $x (0; . + $x.v)",
+    "exit": 0,
+    "stdout": "3e+18",
+    "outcome": "WRONG",
+    "detail": "got 3e+18"
+   },
+   "gojq-0.12.20": {
+    "program": "reduce inputs as $x (0; . + $x.v)",
+    "exit": 0,
+    "stdout": "3000000000000000003",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": "reduce inputs as $x (0; . + $x.v)",
+    "exit": 0,
+    "stdout": "3000000000000000003",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "uint256 max - 1",
+  "why": "ERC-20 max allowance / balances",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": ".v - 1",
+    "exit": 0,
+    "stdout": "115792089237316195423570985008687907853269984665640564039457584007913129639934",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".v - 1",
+    "exit": 0,
+    "stdout": "1.157920892373162e+77",
+    "outcome": "WRONG",
+    "detail": "got 1.157920892373162e+77"
+   },
+   "jq-1.8.2": {
+    "program": ".v - 1",
+    "exit": 0,
+    "stdout": "1.157920892373162e+77",
+    "outcome": "WRONG",
+    "detail": "got 1.157920892373162e+77"
+   },
+   "gojq-0.12.20": {
+    "program": ".v - 1",
+    "exit": 0,
+    "stdout": "115792089237316195423570985008687907853269984665640564039457584007913129639934",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": ".v - 1",
+    "exit": 0,
+    "stdout": "115792089237316195423570985008687907853269984665640564039457584007913129639934",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "(10^20+7) * (10^20+9)",
+  "why": "price * quantity in base units (non-round: round numbers flatter floats)",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": ".a * .b",
+    "exit": 0,
+    "stdout": "10000000000000000001600000000000000000063",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".a * .b",
+    "exit": 0,
+    "stdout": "1e+40",
+    "outcome": "WRONG",
+    "detail": "got 1e+40"
+   },
+   "jq-1.8.2": {
+    "program": ".a * .b",
+    "exit": 0,
+    "stdout": "1e+40",
+    "outcome": "WRONG",
+    "detail": "got 1e+40"
+   },
+   "gojq-0.12.20": {
+    "program": ".a * .b",
+    "exit": 0,
+    "stdout": "10000000000000000001600000000000000000063",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": ".a * .b",
+    "exit": 0,
+    "stdout": "10000000000000000001600000000000000000063",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "10^30 mod 7",
+  "why": "bucketing / sharding by large ID",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": ".a % 7",
+    "exit": 0,
+    "stdout": "6",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".a % 7",
+    "exit": 0,
+    "stdout": "0",
+    "outcome": "WRONG",
+    "detail": "got 0"
+   },
+   "jq-1.8.2": {
+    "program": ".a % 7",
+    "exit": 0,
+    "stdout": "0",
+    "outcome": "WRONG",
+    "detail": "got 0"
+   },
+   "gojq-0.12.20": {
+    "program": ".a % 7",
+    "exit": 0,
+    "stdout": "6",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": ".a % 7",
+    "exit": 0,
+    "stdout": "6",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "floor(10^30 / 3)",
+  "why": "splitting an amount into shares",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": ".a // 3",
+    "exit": 0,
+    "stdout": "333333333333333333333333333333",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".a / 3 | floor",
+    "exit": 0,
+    "stdout": "333333333333333300000000000000",
+    "outcome": "WRONG",
+    "detail": "got 333333333333333300000000000000"
+   },
+   "jq-1.8.2": {
+    "program": ".a / 3 | floor",
+    "exit": 0,
+    "stdout": "333333333333333300000000000000",
+    "outcome": "WRONG",
+    "detail": "got 333333333333333300000000000000"
+   },
+   "gojq-0.12.20": {
+    "program": "(.a - .a % 3) / 3",
+    "exit": 0,
+    "stdout": "333333333333333333333333333333",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": ".a / 3 | floor",
+    "exit": 0,
+    "stdout": "333333333333333316505293553664",
+    "outcome": "WRONG",
+    "detail": "got 333333333333333316505293553664"
+   }
+  }
+ },
+ {
+  "case": "negate -(2^63+1)",
+  "why": "signed deltas on 64-bit+ values",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": "-.a",
+    "exit": 0,
+    "stdout": "-9223372036854775809",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": "(-.a)",
+    "exit": 0,
+    "stdout": "-9223372036854776000",
+    "outcome": "WRONG",
+    "detail": "got -9223372036854776000"
+   },
+   "jq-1.8.2": {
+    "program": "(-.a)",
+    "exit": 0,
+    "stdout": "-9223372036854775809",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "gojq-0.12.20": {
+    "program": "(-.a)",
+    "exit": 0,
+    "stdout": "-9223372036854775809",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": "(-.a)",
+    "exit": 0,
+    "stdout": "-9223372036854775809",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "decimal string -> number + 1",
+  "why": "amounts shipped as strings (wei, BigInt JSON)",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": "int(.v) + 1",
+    "exit": 0,
+    "stdout": "1000000000000000000000002",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".v | tonumber + 1",
+    "exit": 0,
+    "stdout": "1e+24",
+    "outcome": "WRONG",
+    "detail": "got 1e+24"
+   },
+   "jq-1.8.2": {
+    "program": ".v | tonumber + 1",
+    "exit": 0,
+    "stdout": "1e+24",
+    "outcome": "WRONG",
+    "detail": "got 1e+24"
+   },
+   "gojq-0.12.20": {
+    "program": ".v | tonumber + 1",
+    "exit": 0,
+    "stdout": "1000000000000000000000002",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": ".v | tonumber + 1",
+    "exit": 0,
+    "stdout": "1000000000000000000000002",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "number -> string",
+  "why": "re-emit IDs as strings for JavaScript consumers",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": "str(.id)",
+    "exit": 0,
+    "stdout": "\"9007199254740993\"",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".id | tostring",
+    "exit": 0,
+    "stdout": "\"9007199254740993\"",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.8.2": {
+    "program": ".id | tostring",
+    "exit": 0,
+    "stdout": "\"9007199254740993\"",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "gojq-0.12.20": {
+    "program": ".id | tostring",
+    "exit": 0,
+    "stdout": "\"9007199254740993\"",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": ".id | tostring",
+    "exit": 0,
+    "stdout": "\"9007199254740993\"",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "grouped sum by account",
+  "why": "per-wallet totals",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": "sum(.v) by .k",
+    "exit": 0,
+    "stdout": "{\"key\":\"a\",\"value\":2000000000000000000000002}\n{\"key\":\"b\",\"value\":1}",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": "reduce inputs as $x ({}; .[$x.k] += $x.v)",
+    "exit": 0,
+    "stdout": "{\"a\":2e+24,\"b\":1}",
+    "outcome": "WRONG",
+    "detail": "got {\"a\":2e+24,\"b\":1}"
+   },
+   "jq-1.8.2": {
+    "program": "reduce inputs as $x ({}; .[$x.k] += $x.v)",
+    "exit": 0,
+    "stdout": "{\"a\":2e+24,\"b\":1}",
+    "outcome": "WRONG",
+    "detail": "got {\"a\":2e+24,\"b\":1}"
+   },
+   "gojq-0.12.20": {
+    "program": "reduce inputs as $x ({}; .[$x.k] += $x.v)",
+    "exit": 0,
+    "stdout": "{\"a\":2000000000000000000000002,\"b\":1}",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": "reduce inputs as $x ({}; .[$x.k] += $x.v)",
+    "exit": 0,
+    "stdout": "{\"a\":2000000000000000000000002,\"b\":1}",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "hex wei string -> number",
+  "why": "eth_getBalance / tx.value are hex strings",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": "int(.v)",
+    "exit": 0,
+    "stdout": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".v[2:] | explode | reduce .[] as $c (0; . * 16 + (if $c >= 97 then $c - 87 elif $c >= 65 then $c - 55 else $c - 48 end))",
+    "exit": 0,
+    "stdout": "1.157920892373162e+77",
+    "outcome": "WRONG",
+    "detail": "got 1.157920892373162e+77"
+   },
+   "jq-1.8.2": {
+    "program": ".v[2:] | explode | reduce .[] as $c (0; . * 16 + (if $c >= 97 then $c - 87 elif $c >= 65 then $c - 55 else $c - 48 end))",
+    "exit": 0,
+    "stdout": "1.157920892373162e+77",
+    "outcome": "WRONG",
+    "detail": "got 1.157920892373162e+77"
+   },
+   "gojq-0.12.20": {
+    "program": ".v[2:] | explode | reduce .[] as $c (0; . * 16 + (if $c >= 97 then $c - 87 elif $c >= 65 then $c - 55 else $c - 48 end))",
+    "exit": 0,
+    "stdout": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": ".v[2:] | explode | reduce .[] as $c (0; . * 16 + (if $c >= 97 then $c - 87 elif $c >= 65 then $c - 55 else $c - 48 end))",
+    "exit": 0,
+    "stdout": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "5000-digit integer + 1",
+  "why": "no size cap",
+  "integer": true,
+  "tools": {
+   "jelq": {
+    "program": ".v + 1",
+    "exit": 0,
+    "stdout": "10000000000000000000\u202600000000000000 (5001 chars)",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".v + 1",
+    "exit": 0,
+    "stdout": "1.7976931348623157e+308",
+    "outcome": "WRONG",
+    "detail": "got 1.7976931348623157e+308"
+   },
+   "jq-1.8.2": {
+    "program": ".v + 1",
+    "exit": 0,
+    "stdout": "1.7976931348623157e+308",
+    "outcome": "WRONG",
+    "detail": "got 1.7976931348623157e+308"
+   },
+   "gojq-0.12.20": {
+    "program": ".v + 1",
+    "exit": 0,
+    "stdout": "10000000000000000000\u202600000000000000 (5001 chars)",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": ".v + 1",
+    "exit": 0,
+    "stdout": "10000000000000000000\u202600000000000000 (5001 chars)",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "average of 10^18+1 and 10^18+2",
+  "why": "mean of two wei amounts = ...001.5",
+  "integer": false,
+  "tools": {
+   "jelq": {
+    "program": "sum(.v) |> map(. / 2)",
+    "exit": 0,
+    "stdout": "1000000000000000001.5",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": "reduce inputs as $x (0; . + $x.v) / 2",
+    "exit": 0,
+    "stdout": "1e+18",
+    "outcome": "WRONG",
+    "detail": "got 1e+18"
+   },
+   "jq-1.8.2": {
+    "program": "reduce inputs as $x (0; . + $x.v) / 2",
+    "exit": 0,
+    "stdout": "1e+18",
+    "outcome": "WRONG",
+    "detail": "got 1e+18"
+   },
+   "gojq-0.12.20": {
+    "program": "reduce inputs as $x (0; . + $x.v) / 2",
+    "exit": 0,
+    "stdout": "1000000000000000000",
+    "outcome": "WRONG",
+    "detail": "got 1000000000000000000"
+   },
+   "jaq-3.2.0": {
+    "program": "reduce inputs as $x (0; . + $x.v) / 2",
+    "exit": 0,
+    "stdout": "1e18",
+    "outcome": "WRONG",
+    "detail": "got 1e18"
+   }
+  }
+ },
+ {
+  "case": "sum of 0.1 + 0.2 (decimal dollars)",
+  "why": "prices sent as decimal JSON numbers",
+  "integer": false,
+  "tools": {
+   "jelq": {
+    "program": "sum(.v)",
+    "exit": 0,
+    "stdout": "0.3",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": "reduce inputs as $x (0; . + $x.v)",
+    "exit": 0,
+    "stdout": "0.30000000000000004",
+    "outcome": "WRONG",
+    "detail": "got 0.30000000000000004"
+   },
+   "jq-1.8.2": {
+    "program": "reduce inputs as $x (0; . + $x.v)",
+    "exit": 0,
+    "stdout": "0.30000000000000004",
+    "outcome": "WRONG",
+    "detail": "got 0.30000000000000004"
+   },
+   "gojq-0.12.20": {
+    "program": "reduce inputs as $x (0; . + $x.v)",
+    "exit": 0,
+    "stdout": "0.30000000000000004",
+    "outcome": "WRONG",
+    "detail": "got 0.30000000000000004"
+   },
+   "jaq-3.2.0": {
+    "program": "reduce inputs as $x (0; . + $x.v)",
+    "exit": 0,
+    "stdout": "0.30000000000000004",
+    "outcome": "WRONG",
+    "detail": "got 0.30000000000000004"
+   }
+  }
+ },
+ {
+  "case": "1e+21 + 1 (JavaScript JSON.stringify output)",
+  "why": "JS writes integers >= 10^21 as 1e+21",
+  "integer": false,
+  "tools": {
+   "jelq": {
+    "program": ".v + 1",
+    "exit": 0,
+    "stdout": "1000000000000000000001",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".v + 1",
+    "exit": 0,
+    "stdout": "1e+21",
+    "outcome": "WRONG",
+    "detail": "got 1e+21"
+   },
+   "jq-1.8.2": {
+    "program": ".v + 1",
+    "exit": 0,
+    "stdout": "1e+21",
+    "outcome": "WRONG",
+    "detail": "got 1e+21"
+   },
+   "gojq-0.12.20": {
+    "program": ".v + 1",
+    "exit": 0,
+    "stdout": "1e+21",
+    "outcome": "WRONG",
+    "detail": "got 1e+21"
+   },
+   "jaq-3.2.0": {
+    "program": ".v + 1",
+    "exit": 0,
+    "stdout": "1e21",
+    "outcome": "WRONG",
+    "detail": "got 1e21"
+   }
+  }
+ },
+ {
+  "case": "sum of ten 0.1 payments",
+  "why": "micro-payments add up to exactly 1",
+  "integer": false,
+  "tools": {
+   "jelq": {
+    "program": "sum(.v)",
+    "exit": 0,
+    "stdout": "1.0",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": "reduce inputs as $x (0; . + $x.v)",
+    "exit": 0,
+    "stdout": "0.9999999999999999",
+    "outcome": "WRONG",
+    "detail": "got 0.9999999999999999"
+   },
+   "jq-1.8.2": {
+    "program": "reduce inputs as $x (0; . + $x.v)",
+    "exit": 0,
+    "stdout": "0.9999999999999999",
+    "outcome": "WRONG",
+    "detail": "got 0.9999999999999999"
+   },
+   "gojq-0.12.20": {
+    "program": "reduce inputs as $x (0; . + $x.v)",
+    "exit": 0,
+    "stdout": "0.9999999999999999",
+    "outcome": "WRONG",
+    "detail": "got 0.9999999999999999"
+   },
+   "jaq-3.2.0": {
+    "program": "reduce inputs as $x (0; . + $x.v)",
+    "exit": 0,
+    "stdout": "0.9999999999999999",
+    "outcome": "WRONG",
+    "detail": "got 0.9999999999999999"
+   }
+  }
+ },
+ {
+  "case": "19.99 x 3",
+  "why": "price * quantity",
+  "integer": false,
+  "tools": {
+   "jelq": {
+    "program": ".p * .q",
+    "exit": 0,
+    "stdout": "59.97",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".p * .q",
+    "exit": 0,
+    "stdout": "59.97",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.8.2": {
+    "program": ".p * .q",
+    "exit": 0,
+    "stdout": "59.97",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "gojq-0.12.20": {
+    "program": ".p * .q",
+    "exit": 0,
+    "stdout": "59.97",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jaq-3.2.0": {
+    "program": ".p * .q",
+    "exit": 0,
+    "stdout": "59.97",
+    "outcome": "exact",
+    "detail": ""
+   }
+  }
+ },
+ {
+  "case": "0.07 x 100 (dollars -> cents)",
+  "why": "unit conversion",
+  "integer": false,
+  "tools": {
+   "jelq": {
+    "program": ".v * 100",
+    "exit": 0,
+    "stdout": "7.00",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".v * 100",
+    "exit": 0,
+    "stdout": "7.000000000000001",
+    "outcome": "WRONG",
+    "detail": "got 7.000000000000001"
+   },
+   "jq-1.8.2": {
+    "program": ".v * 100",
+    "exit": 0,
+    "stdout": "7.000000000000001",
+    "outcome": "WRONG",
+    "detail": "got 7.000000000000001"
+   },
+   "gojq-0.12.20": {
+    "program": ".v * 100",
+    "exit": 0,
+    "stdout": "7.000000000000001",
+    "outcome": "WRONG",
+    "detail": "got 7.000000000000001"
+   },
+   "jaq-3.2.0": {
+    "program": ".v * 100",
+    "exit": 0,
+    "stdout": "7.000000000000001",
+    "outcome": "WRONG",
+    "detail": "got 7.000000000000001"
+   }
+  }
+ },
+ {
+  "case": "123456789012345678.91 + 0.01",
+  "why": "large balance with cents",
+  "integer": false,
+  "tools": {
+   "jelq": {
+    "program": ".v + 0.01",
+    "exit": 0,
+    "stdout": "123456789012345678.92",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".v + 0.01",
+    "exit": 0,
+    "stdout": "123456789012345680",
+    "outcome": "WRONG",
+    "detail": "got 123456789012345680"
+   },
+   "jq-1.8.2": {
+    "program": ".v + 0.01",
+    "exit": 0,
+    "stdout": "123456789012345680",
+    "outcome": "WRONG",
+    "detail": "got 123456789012345680"
+   },
+   "gojq-0.12.20": {
+    "program": ".v + 0.01",
+    "exit": 0,
+    "stdout": "123456789012345680",
+    "outcome": "WRONG",
+    "detail": "got 123456789012345680"
+   },
+   "jaq-3.2.0": {
+    "program": ".v + 0.01",
+    "exit": 0,
+    "stdout": "1.2345678901234568e17",
+    "outcome": "WRONG",
+    "detail": "got 1.2345678901234568e17"
+   }
+  }
+ },
+ {
+  "case": "\"0.10\" string price x 3",
+  "why": "prices shipped as strings",
+  "integer": false,
+  "tools": {
+   "jelq": {
+    "program": "num(.p) * 3",
+    "exit": 0,
+    "stdout": "0.30",
+    "outcome": "exact",
+    "detail": ""
+   },
+   "jq-1.7": {
+    "program": ".p | tonumber * 3",
+    "exit": 0,
+    "stdout": "0.30000000000000004",
+    "outcome": "WRONG",
+    "detail": "got 0.30000000000000004"
+   },
+   "jq-1.8.2": {
+    "program": ".p | tonumber * 3",
+    "exit": 0,
+    "stdout": "0.30000000000000004",
+    "outcome": "WRONG",
+    "detail": "got 0.30000000000000004"
+   },
+   "gojq-0.12.20": {
+    "program": ".p | tonumber * 3",
+    "exit": 0,
+    "stdout": "0.30000000000000004",
+    "outcome": "WRONG",
+    "detail": "got 0.30000000000000004"
+   },
+   "jaq-3.2.0": {
+    "program": ".p | tonumber * 3",
+    "exit": 0,
+    "stdout": "0.30000000000000004",
+    "outcome": "WRONG",
+    "detail": "got 0.30000000000000004"
+   }
+  }
+ },
+ {
+  "case": "1 / 3 (no exact decimal exists)",
+  "why": "must refuse, or round only when asked",
+  "integer": false,
+  "tools": {
+   "jelq": {
+    "program": ".a / .b",
+    "exit": 1,
+    "stdout": "",
+    "outcome": "refused",
+    "detail": "jelq: input line 1: 1 / 3 has no exact decimal result (round explicitly with div(a, b, places), or use // for floor division)"
+   },
+   "jq-1.7": {
+    "program": ".a / .b",
+    "exit": 0,
+    "stdout": "0.3333333333333333",
+    "outcome": "APPROX",
+    "detail": "got 0.3333333333333333"
+   },
+   "jq-1.8.2": {
+    "program": ".a / .b",
+    "exit": 0,
+    "stdout": "0.3333333333333333",
+    "outcome": "APPROX",
+    "detail": "got 0.3333333333333333"
+   },
+   "gojq-0.12.20": {
+    "program": ".a / .b",
+    "exit": 0,
+    "stdout": "0.3333333333333333",
+    "outcome": "APPROX",
+    "detail": "got 0.3333333333333333"
+   },
+   "jaq-3.2.0": {
+    "program": ".a / .b",
+    "exit": 0,
+    "stdout": "0.3333333333333333",
+    "outcome": "APPROX",
+    "detail": "got 0.3333333333333333"
+   }
+  }
+ }
+]

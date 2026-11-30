@@ -1,0 +1,996 @@
+#!/usr/bin/env python3
+"""Jelq reference interpreter.
+
+Jelq is a deliberately small pipeline language over NDJSON streams with two
+hard invariants:
+
+  1. Exact numbers. The only number type is the exact decimal: every JSON
+     number (42, 19.99, 1e18) is held exactly as written. No operator or
+     builtin can produce a float or round implicitly: / is exact or an error
+     (1/3 has no exact decimal), and rounding happens only via round()/div().
+     There is no digit cap: numbers are libmpdec decimals (base 10^19), so
+     text <-> number conversion is linear, unlike CPython's int whose
+     conversion is superlinear and capped at 4300 digits by default.
+  2. Streaming. Every stage is a lazy stream transformer. The language has no
+     construct that buffers the stream; retained state is limited to the
+     current record plus explicit accumulator state.
+
+See SPEC.md for the grammar and semantics.
+"""
+
+from __future__ import annotations
+
+import decimal
+import json
+import re
+import sys
+from decimal import Decimal
+from functools import lru_cache
+from typing import Any, Callable, Iterable, Iterator, NamedTuple
+
+Value = Any  # None | bool | Decimal (finite, never negative zero) | str | list[Value] | dict[str, Value]
+Expr = Callable[[Value, Value], Value]  # (input, $acc) -> value
+Stage = Callable[[Iterator[Value]], Iterator[Value]]
+
+
+class JelqError(Exception):
+    """Any Jelq parse or runtime error. Errors are fatal; nothing is skipped."""
+
+
+# --------------------------------------------------------------------------
+# Numbers
+#
+# A Jelq number is a finite Decimal, never negative zero. Integers parsed from
+# plain digits have exponent 0; decimals keep their scale (0.10 stays 0.10). Every
+# arithmetic step goes through _C, an unbounded-precision context that traps
+# Inexact and Rounded, so a rounding bug raises instead of corrupting data.
+# Never use bare Decimal operators (+, *, abs, //, %) on values: they use the
+# thread's default context (28 digits) and would round silently.
+# --------------------------------------------------------------------------
+
+_C = decimal.Context(
+    prec=decimal.MAX_PREC,
+    Emax=decimal.MAX_EMAX,
+    Emin=decimal.MIN_EMIN,
+    traps=[
+        decimal.Inexact,
+        decimal.Rounded,
+        decimal.InvalidOperation,
+        decimal.DivisionByZero,
+        decimal.Overflow,
+        decimal.FloatOperation,
+    ],
+)
+_ZERO = Decimal(0)
+_ONE = Decimal(1)
+_SMALL_HEX = 512  # hex digits converted directly; ~617 decimal digits, far below CPython's cap
+
+# Exponent notation is compression: "1e999999999" is 11 bytes but adding 1 to it
+# needs a billion digits. Numbers written in exponent form may not exceed this
+# magnitude. Plainly written numbers have no limit (their cost is their length).
+MAX_EXPONENT = 10_000
+
+
+def _norm(d: Decimal) -> Decimal:
+    return d.copy_abs() if not d else d  # erase -0, keep scale (-0.00 -> 0.00)
+
+
+def _fmt(d: Decimal) -> str:
+    """Plain decimal text, never exponent form (str() would give 1E+3)."""
+    return format(d, "f")
+
+
+def _parse_number(text: str) -> Decimal:
+    """Exact decimal from JSON-number text, with the exponent-notation guard."""
+    d = Decimal(text)  # the constructor is exact (no context rounding)
+    if ("e" in text or "E" in text) and abs(d.adjusted()) > MAX_EXPONENT:
+        raise JelqError(f"number {text[:40]} exceeds the exponent-notation limit of 1e±{MAX_EXPONENT}")
+    return _norm(d)
+
+
+def _integral(d: Decimal) -> bool:
+    return d == _C.to_integral_value(d)
+
+
+def from_int(n: int) -> Decimal:
+    """Host int -> Jelq integer, subquadratic (Decimal(int) is quadratic)."""
+    if n < 0:
+        return _norm(_C.minus(from_int(-n)))
+    return _hex_to_dec(format(n, "x"))
+
+
+@lru_cache(maxsize=256)
+def _pow16(k: int) -> Decimal:
+    return _C.power(Decimal(16), k)
+
+
+def _hex_to_dec(h: str) -> Decimal:
+    """Hex digits -> integer by divide and conquer over libmpdec multiplication."""
+    if len(h) <= _SMALL_HEX:
+        return Decimal(int(h, 16))
+    k = len(h) // 2
+    return _C.add(_C.multiply(_hex_to_dec(h[:-k]), _pow16(k)), _hex_to_dec(h[-k:]))
+
+
+def _dec_to_hex(n: Decimal, width: int = 0) -> str:
+    """Non-negative integer -> hex digits (zero-padded to width), divide and conquer."""
+    if n < _pow16(_SMALL_HEX):
+        return format(int(n), "x").zfill(width)
+    hex_len = (n.adjusted() + 1) * 5 // 6 + 1  # 1 decimal digit ~ 0.83 hex digits
+    k = hex_len // 2
+    q, r = _C.divmod(n, _pow16(k))
+    low = _dec_to_hex(r, k)
+    return (low.lstrip("0") or "0" if not q else _dec_to_hex(q) + low).zfill(width)
+
+
+# --------------------------------------------------------------------------
+# Values
+# --------------------------------------------------------------------------
+
+
+def typeof(v: Value) -> str:
+    if v is None:
+        return "null"
+    if v is True or v is False:
+        return "boolean"
+    t = type(v)
+    if t is Decimal:
+        return "number"
+    if t is str:
+        return "string"
+    if t is list:
+        return "array"
+    if t is dict:
+        return "object"
+    raise JelqError(f"not a Jelq value: {t.__name__}")
+
+
+def from_host(v: Any) -> Value:
+    """Convert a host value for the Python API: int -> Jelq integer; floats rejected."""
+    t = type(v)
+    if t is int:
+        return from_int(v)
+    if t is Decimal:
+        if not v.is_finite():
+            raise JelqError(f"not a finite number: {v}")
+        return _norm(v)
+    if t is list:
+        return [from_host(x) for x in v]
+    if t is dict:
+        if any(type(k) is not str for k in v):
+            raise JelqError("object keys must be strings")
+        return {k: from_host(x) for k, x in v.items()}
+    typeof(v)  # accepts null/bool/str, raises for anything else (e.g. float)
+    return v
+
+
+def equal(a: Value, b: Value) -> bool:
+    ta, tb = typeof(a), typeof(b)
+    if ta != tb:
+        return False
+    if ta == "array":
+        return len(a) == len(b) and all(equal(x, y) for x, y in zip(a, b))
+    if ta == "object":
+        return a.keys() == b.keys() and all(equal(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _encode(v: Value, out: list[str], sort_keys: bool) -> None:
+    if v is None:
+        out.append("null")
+    elif v is True:
+        out.append("true")
+    elif v is False:
+        out.append("false")
+    else:
+        t = type(v)
+        if t is Decimal:
+            # Grouping keys: numerically equal numbers (1, 1.0, 1.00) share one canonical text.
+            out.append(_fmt(_C.normalize(v)) if sort_keys else _fmt(v))
+        elif t is str:
+            out.append(json.dumps(v, ensure_ascii=False))
+        elif t is list:
+            out.append("[")
+            for i, x in enumerate(v):
+                if i:
+                    out.append(",")
+                _encode(x, out, sort_keys)
+            out.append("]")
+        elif t is dict:
+            out.append("{")
+            for i, k in enumerate(sorted(v) if sort_keys else v):
+                if i:
+                    out.append(",")
+                out.append(json.dumps(k, ensure_ascii=False))
+                out.append(":")
+                _encode(v[k], out, sort_keys)
+            out.append("}")
+        else:
+            typeof(v)  # raises
+
+
+def _canon(v: Value) -> str:
+    """Canonical text of a value, for grouping keys (equal() <=> same text)."""
+    out: list[str] = []
+    _encode(v, out, sort_keys=True)
+    return "".join(out)
+
+
+# --------------------------------------------------------------------------
+# Input / output
+# --------------------------------------------------------------------------
+
+
+def _reject_constant(text: str) -> Value:
+    raise JelqError(f"{text} in input (Jelq numbers are exact decimals; NaN/Infinity have no value)")
+
+
+_DECODER = json.JSONDecoder(
+    parse_int=_parse_number, parse_float=_parse_number, parse_constant=_reject_constant
+)
+
+
+def decode_record(text: str) -> Value:
+    try:
+        return _DECODER.decode(text)
+    except JelqError:
+        raise
+    except RecursionError:
+        raise JelqError("input nested too deeply") from None
+    except ValueError as e:  # JSONDecodeError
+        raise JelqError(f"invalid input: {e}") from None
+
+
+def encode_record(v: Value) -> str:
+    out: list[str] = []
+    try:
+        _encode(v, out, sort_keys=False)
+    except RecursionError:
+        raise JelqError("output nested too deeply") from None
+    return "".join(out)
+
+
+# --------------------------------------------------------------------------
+# Lexer
+# --------------------------------------------------------------------------
+
+
+class Tok(NamedTuple):
+    kind: str  # num | str | var | ident | op | eof
+    text: str
+    pos: int
+
+
+_TOKEN = re.compile(
+    r"""
+     (?P<ws>\s+|\#[^\n]*)
+    |(?P<num>[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9]+)?)
+    |(?P<str>"(?:[^"\\\n]|\\.)*")
+    |(?P<var>\$[A-Za-z_][A-Za-z0-9_]*)
+    |(?P<ident>[A-Za-z_][A-Za-z0-9_]*)
+    |(?P<op>\|>|\?\?|==|!=|<=|>=|//|[-+*/%<>.,:()\[\]{}])
+    """,
+    re.X,
+)
+_NUM_LITERAL = re.compile(r"(0|[1-9][0-9]*(_[0-9]+)*)(\.[0-9]+(_[0-9]+)*)?([eE][+-]?[0-9]+)?")
+
+
+def tokenize(src: str) -> list[Tok]:
+    toks: list[Tok] = []
+    i = 0
+    while i < len(src):
+        m = _TOKEN.match(src, i)
+        if not m:
+            raise JelqError(f"parse error at column {i + 1}: unexpected {src[i]!r}")
+        kind = m.lastgroup
+        assert kind is not None
+        if kind != "ws":
+            if kind == "num" and not _NUM_LITERAL.fullmatch(m.group()):
+                raise JelqError(f"parse error at column {i + 1}: bad number literal {m.group()!r}")
+            toks.append(Tok(kind, m.group(), i))
+        i = m.end()
+    toks.append(Tok("eof", "", len(src)))
+    return toks
+
+
+# --------------------------------------------------------------------------
+# Operators and builtins
+# --------------------------------------------------------------------------
+
+
+def _need(v: Value, t: str, what: str) -> Value:
+    if typeof(v) != t:
+        raise JelqError(f"{what} expects {t}, got {typeof(v)}")
+    return v
+
+
+def _bool(v: Value, what: str) -> bool:
+    return _need(v, "boolean", what)
+
+
+def _add(a: Value, b: Value) -> Value:
+    ta, tb = typeof(a), typeof(b)
+    if ta == tb == "number":
+        return _norm(_C.add(a, b))
+    if ta == tb == "string":
+        return a + b
+    raise JelqError(f"cannot add {ta} and {tb}")
+
+
+def _num_op(name: str, fn: Callable[[Decimal, Decimal], Decimal]) -> Callable[[Value, Value], Value]:
+    def op(a: Value, b: Value) -> Value:
+        return _norm(fn(_need(a, "number", f"'{name}'"), _need(b, "number", f"'{name}'")))
+
+    return op
+
+
+def _need_int(v: Value, what: str) -> Decimal:
+    d = _need(v, "number", what)
+    if not _integral(d):
+        raise JelqError(f"{what} expects an integer, got {_short(d)}")
+    return _norm(_C.to_integral_value(d))  # exact here; quantize would signal Rounded on 2.0
+
+
+def _short(d: Decimal) -> str:
+    s = _fmt(d)
+    return s if len(s) <= 40 else f"{s[:18]}...{s[-18:]} ({len(s.lstrip('-'))} digits)"
+
+
+def _floor_divmod(a: Decimal, b: Decimal) -> tuple[Decimal, Decimal]:
+    """Floor division: a = b*q + r, with r taking the sign of b (Python semantics)."""
+    if not b:
+        raise JelqError("division by zero")
+    q, r = _C.divmod(a, b)  # truncates toward zero
+    if r and (r < 0) != (b < 0):
+        q, r = _C.subtract(q, _ONE), _C.add(r, b)
+    return _norm(q), _norm(r)
+
+
+def _exact_div(a: Decimal, b: Decimal) -> Decimal:
+    """a / b exactly, or an error if the quotient has no finite decimal expansion.
+
+    If a/b terminates, its coefficient has at most digits(A) + k digits, where
+    10^k clears the 2s and 5s of b's reduced denominator and k <= log2(B) <
+    4*digits(B). So computing at that precision with Inexact trapped is exact
+    whenever an exact answer exists, and signals Inexact exactly when none does.
+    """
+    if not b:
+        raise JelqError("division by zero")
+    ctx = decimal.Context(
+        prec=len(_fmt(a)) + 4 * len(_fmt(b)) + 2,
+        Emax=decimal.MAX_EMAX,
+        Emin=decimal.MIN_EMIN,
+        traps=[decimal.Inexact, decimal.InvalidOperation, decimal.DivisionByZero, decimal.Overflow],
+    )
+    try:
+        return ctx.divide(a, b)
+    except decimal.Inexact:
+        raise JelqError(
+            f"{_short(a)} / {_short(b)} has no exact decimal result "
+            "(round explicitly with div(a, b, places), or use // for floor division)"
+        ) from None
+
+
+_HALF_EVEN = decimal.Context(
+    prec=decimal.MAX_PREC, Emax=decimal.MAX_EMAX, Emin=decimal.MIN_EMIN,
+    rounding=decimal.ROUND_HALF_EVEN, traps=[decimal.InvalidOperation, decimal.Overflow],
+)
+
+
+def _places(n: Value, what: str) -> int:
+    k = _need_int(n, what)
+    if abs(k) > MAX_EXPONENT:
+        raise JelqError(f"{what}: places must be within ±{MAX_EXPONENT}")
+    return int(k)
+
+
+def _b_round(x: Value, n: Value) -> Decimal:
+    """Explicit rounding to n decimal places, half to even (banker's rounding)."""
+    d, k = _need(x, "number", "round()"), _places(n, "round()")
+    return _norm(_HALF_EVEN.quantize(d, Decimal(1).scaleb(-k)))
+
+
+def _b_div(a: Value, b: Value, n: Value) -> Decimal:
+    """a / b rounded to n decimal places, half to even, with no double rounding."""
+    x, y, k = _need(a, "number", "div()"), _need(b, "number", "div()"), _places(n, "div()")
+    if not y:
+        raise JelqError("division by zero")
+    q, r = _C.divmod(_C.scaleb(x, k), y)  # q truncated toward zero; r exact
+    twice_r, abs_y = _C.multiply(Decimal(2), _C.abs(r)), _C.abs(y)
+    if twice_r > abs_y or (twice_r == abs_y and _C.remainder(q, Decimal(2))):
+        q = _C.add(q, -_ONE if (x < 0) != (y < 0) else _ONE)
+    return _norm(_C.scaleb(q, -k))  # q is an integer, so this is exact
+
+
+_ARITH: dict[str, Callable[[Value, Value], Value]] = {
+    "+": _add,
+    "-": _num_op("-", _C.subtract),
+    "*": _num_op("*", _C.multiply),
+    "/": _num_op("/", _exact_div),
+    "//": _num_op("//", lambda a, b: _floor_divmod(a, b)[0]),
+    "%": _num_op("%", lambda a, b: _floor_divmod(a, b)[1]),
+}
+
+
+def _orderable(a: Value, b: Value) -> None:
+    ta, tb = typeof(a), typeof(b)
+    if ta != tb or ta not in ("number", "string"):
+        raise JelqError(f"cannot order {ta} and {tb}")
+
+
+def _less(a: Value, b: Value) -> bool:
+    _orderable(a, b)
+    return a < b
+
+
+def _ordered(fn: Callable[[Value, Value], bool]) -> Callable[[Value, Value], bool]:
+    def op(a: Value, b: Value) -> bool:
+        _orderable(a, b)
+        return fn(a, b)
+
+    return op
+
+
+_COMPARE: dict[str, Callable[[Value, Value], bool]] = {
+    "==": equal,
+    "!=": lambda a, b: not equal(a, b),
+    "<": _less,
+    ">": _ordered(lambda a, b: a > b),
+    "<=": _ordered(lambda a, b: a <= b),
+    ">=": _ordered(lambda a, b: a >= b),
+}
+
+_INT_TEXT = re.compile(r"-?(0|[1-9][0-9]*)|0x[0-9a-fA-F]+")
+_NUM_TEXT = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?|0x[0-9a-fA-F]+")
+
+
+def _b_int(v: Value) -> Decimal:
+    t = typeof(v)
+    if t == "number":
+        return _need_int(v, "int()")
+    if t == "string" and _INT_TEXT.fullmatch(v):
+        return _hex_to_dec(v[2:]) if v.startswith("0x") else _norm(Decimal(v))
+    raise JelqError(f"int() cannot convert {t} {encode_record(v)[:40]} (num() accepts decimals)")
+
+
+def _b_num(v: Value) -> Decimal:
+    t = typeof(v)
+    if t == "number":
+        return v
+    if t == "string" and _NUM_TEXT.fullmatch(v):
+        return _hex_to_dec(v[2:]) if v.startswith("0x") else _parse_number(v)
+    raise JelqError(f"num() cannot convert {t} {encode_record(v)[:40]}")
+
+
+def _b_str(v: Value) -> str:
+    t = typeof(v)
+    if t == "string":
+        return v
+    if t == "number":
+        return _fmt(v)
+    raise JelqError(f"str() expects number or string, got {t}")
+
+
+def _b_hex(v: Value) -> str:
+    n = _need_int(v, "hex()")
+    if n < 0:
+        raise JelqError("hex() expects a non-negative integer")
+    return "0x" + _dec_to_hex(n)
+
+
+def _b_length(v: Value) -> Decimal:
+    t = typeof(v)
+    if t in ("string", "array", "object"):
+        return Decimal(len(v))
+    raise JelqError(f"length() expects string, array or object, got {t}")
+
+
+def _b_has(o: Value, k: Value) -> bool:
+    return _need(k, "string", "has()") in _need(o, "object", "has()")
+
+
+_BUILTINS: dict[str, tuple[int, Callable[..., Value]]] = {
+    "int": (1, _b_int),
+    "num": (1, _b_num),
+    "round": (2, _b_round),
+    "div": (3, _b_div),
+    "str": (1, _b_str),
+    "hex": (1, _b_hex),
+    "abs": (1, lambda v: _C.abs(_need(v, "number", "abs()"))),
+    "length": (1, _b_length),
+    "keys": (1, lambda v: list(_need(v, "object", "keys()"))),
+    "has": (2, _b_has),
+    "type": (1, typeof),
+}
+
+
+def _index(base: Value, key: Value) -> Value:
+    tb, tk = typeof(base), typeof(key)
+    if tb == "null":
+        return None
+    if tb == "object" and tk == "string":
+        return base.get(key)
+    if tb == "array" and tk == "number":
+        if not _integral(key):
+            raise JelqError(f"array index must be an integer, got {_short(key)}")
+        n = len(base)
+        if not -n <= key < n:  # compare before int(): key may have millions of digits
+            return None
+        i = int(key)
+        return base[i + n if i < 0 else i]
+    raise JelqError(f"cannot index {tb} with {tk}")
+
+
+# --------------------------------------------------------------------------
+# Parser: source -> closures. Expressions are Expr; stages are Stage.
+# --------------------------------------------------------------------------
+
+_HARD_KEYWORDS = {"with", "by", "if", "then", "else", "and", "or", "not", "true", "false", "null"}
+
+
+class Parser:
+    def __init__(self, src: str) -> None:
+        self.toks = tokenize(src)
+        self.i = 0
+        self.acc_scope = False  # True only while parsing an acc/scan step
+
+    # -- token helpers
+    def peek(self, k: int = 0) -> Tok:
+        return self.toks[min(self.i + k, len(self.toks) - 1)]
+
+    def next(self) -> Tok:
+        t = self.peek()
+        self.i += 1
+        return t
+
+    def is_(self, text: str, k: int = 0) -> bool:
+        t = self.peek(k)
+        return t.kind in ("op", "ident") and t.text == text
+
+    def accept(self, text: str) -> bool:
+        if self.is_(text):
+            self.i += 1
+            return True
+        return False
+
+    def expect(self, text: str) -> None:
+        if not self.accept(text):
+            self.fail(f"expected {text!r}")
+
+    def fail(self, msg: str, tok: Tok | None = None) -> None:
+        t = tok or self.peek()
+        found = "end of program" if t.kind == "eof" else repr(t.text)
+        raise JelqError(f"parse error at column {t.pos + 1}: {msg}, found {found}")
+
+    # -- program
+    def program(self) -> Stage:
+        stages = [self.stage()]
+        while self.accept("|>"):
+            stages.append(self.stage())
+        if self.peek().kind != "eof":
+            self.fail("expected '|>' or end of program")
+
+        def run(it: Iterator[Value]) -> Iterator[Value]:
+            for s in stages:
+                it = s(it)
+            return it
+
+        return run
+
+    def stage(self) -> Stage:
+        t = self.peek()
+        name = t.text if t.kind == "ident" else ""
+        call = self.is_("(", 1)
+        if name in ("filter", "map", "expand") and call:
+            self.next()
+            self.expect("(")
+            e = self.expr()
+            self.expect(")")
+            return {"filter": _filter, "map": _map, "expand": _expand}[name](e)
+        if name == "take" and call:
+            self.next()
+            self.expect("(")
+            n = self.next()
+            count = Decimal(n.text.replace("_", "")) if n.kind == "num" else None
+            if count is None or not _integral(count) or count < 0 or abs(count.adjusted()) > MAX_EXPONENT:
+                self.fail("take() expects a non-negative integer literal", n)
+            self.expect(")")
+            return _take(int(count))
+        if name in ("acc", "scan"):
+            self.next()
+            self.acc_scope = True
+            step = self.expr()
+            self.acc_scope = False
+            self.expect("with")
+            init = self.expr()
+            return _fold(step, init, self.by_clause(), emit_each=(name == "scan"))
+        if name in ("sum", "min", "max") and call:
+            self.next()
+            self.expect("(")
+            e = self.expr()
+            self.expect(")")
+            return _fold(*_SUGAR[name](e), self.by_clause(), emit_each=False)
+        if name == "count":
+            self.next()
+            return _fold(*_SUGAR["count"](None), self.by_clause(), emit_each=False)
+        return _map(self.expr())
+
+    def by_clause(self) -> Expr | None:
+        return self.expr() if self.accept("by") else None
+
+    # -- expressions, lowest precedence first
+    def expr(self) -> Expr:
+        left = self.or_()
+        while self.accept("??"):
+            right = self.or_()
+            left = _coalesce(left, right)
+        return left
+
+    def or_(self) -> Expr:
+        left = self.and_()
+        while self.accept("or"):
+            right = self.and_()
+            left = _or(left, right)
+        return left
+
+    def and_(self) -> Expr:
+        left = self.not_()
+        while self.accept("and"):
+            right = self.not_()
+            left = _and(left, right)
+        return left
+
+    def not_(self) -> Expr:
+        if self.accept("not"):
+            x = self.not_()
+            return lambda v, a: not _bool(x(v, a), "'not'")
+        return self.compare()
+
+    def compare(self) -> Expr:
+        left = self.additive()
+        t = self.peek()
+        if t.kind == "op" and t.text in _COMPARE:
+            self.next()
+            right = self.additive()
+            nt = self.peek()
+            if nt.kind == "op" and nt.text in _COMPARE:
+                self.fail("comparisons do not chain; use 'and'", nt)
+            return _binary(_COMPARE[t.text], left, right)
+        return left
+
+    def additive(self) -> Expr:
+        left = self.multiplicative()
+        while self.peek().kind == "op" and self.peek().text in ("+", "-"):
+            op = self.next().text
+            left = _binary(_ARITH[op], left, self.multiplicative())
+        return left
+
+    def multiplicative(self) -> Expr:
+        left = self.unary()
+        while self.peek().kind == "op" and self.peek().text in ("*", "/", "//", "%"):
+            op = self.next().text
+            left = _binary(_ARITH[op], left, self.unary())
+        return left
+
+    def unary(self) -> Expr:
+        if self.accept("-"):
+            x = self.unary()
+            return lambda v, a: _norm(_C.minus(_need(x(v, a), "number", "unary '-'")))
+        return self.postfix(self.primary())
+
+    def postfix(self, base: Expr) -> Expr:
+        while True:
+            if self.is_(".") and self.field_follows():
+                base = _index_expr(base, _const(self.field_name()))
+            elif self.accept("["):
+                key = self.expr()
+                self.expect("]")
+                base = _index_expr(base, key)
+            else:
+                return base
+
+    def field_follows(self) -> bool:
+        """'.' immediately followed (no space) by a name or string literal."""
+        dot, nxt = self.peek(), self.peek(1)
+        return nxt.kind in ("ident", "str") and nxt.pos == dot.pos + 1
+
+    def field_name(self) -> str:
+        self.next()  # '.'
+        t = self.next()
+        return self.string_literal(t) if t.kind == "str" else t.text
+
+    def string_literal(self, t: Tok) -> str:
+        try:
+            return json.loads(t.text)
+        except ValueError:
+            self.fail("bad string literal", t)
+            raise AssertionError  # unreachable
+
+    def primary(self) -> Expr:
+        t = self.peek()
+        if t.kind == "num":
+            self.next()
+            return _const(_parse_number(t.text.replace("_", "")))
+        if t.kind == "str":
+            self.next()
+            return _const(self.string_literal(t))
+        if t.kind == "var":
+            self.next()
+            if t.text != "$acc":
+                self.fail("unknown variable", t)
+            if not self.acc_scope:
+                self.fail("$acc is only defined in the step of acc/scan", t)
+            return lambda v, a: a
+        if self.is_("."):
+            if self.field_follows():
+                return _index_expr(lambda v, a: v, _const(self.field_name()))
+            self.next()
+            return lambda v, a: v
+        if self.accept("("):
+            e = self.expr()
+            self.expect(")")
+            return e
+        if self.accept("["):
+            items: list[Expr] = []
+            if not self.accept("]"):
+                items.append(self.expr())
+                while self.accept(","):
+                    items.append(self.expr())
+                self.expect("]")
+            return lambda v, a: [f(v, a) for f in items]
+        if self.accept("{"):
+            return self.object_literal()
+        if t.kind == "ident":
+            if t.text in ("true", "false", "null"):
+                self.next()
+                return _const({"true": True, "false": False, "null": None}[t.text])
+            if t.text == "if":
+                return self.conditional()
+            if t.text in _BUILTINS and self.is_("(", 1):
+                return self.call()
+            if t.text in _HARD_KEYWORDS:
+                self.fail("unexpected keyword", t)
+            self.fail("unknown name (fields are written .name)", t)
+        self.fail("expected an expression", t)
+        raise AssertionError  # unreachable
+
+    def object_literal(self) -> Expr:
+        fields: list[tuple[str, Expr]] = []
+        seen: set[str] = set()
+        if not self.accept("}"):
+            while True:
+                kt = self.next()
+                if kt.kind == "ident":
+                    key = kt.text
+                elif kt.kind == "str":
+                    key = self.string_literal(kt)
+                else:
+                    self.fail("expected an object key", kt)
+                if key in seen:
+                    self.fail(f"duplicate key {key!r}", kt)
+                seen.add(key)
+                self.expect(":")
+                fields.append((key, self.expr()))
+                if not self.accept(","):
+                    break
+            self.expect("}")
+        return lambda v, a: {k: f(v, a) for k, f in fields}
+
+    def conditional(self) -> Expr:
+        self.expect("if")
+        c = self.expr()
+        self.expect("then")
+        yes = self.expr()
+        self.expect("else")
+        no = self.expr()
+        return lambda v, a: yes(v, a) if _bool(c(v, a), "'if'") else no(v, a)
+
+    def call(self) -> Expr:
+        name = self.next()
+        self.expect("(")
+        args: list[Expr] = []
+        if not self.accept(")"):
+            args.append(self.expr())
+            while self.accept(","):
+                args.append(self.expr())
+            self.expect(")")
+        arity, fn = _BUILTINS[name.text]
+        if len(args) != arity:
+            self.fail(f"{name.text}() takes {arity} argument(s), got {len(args)}", name)
+        return lambda v, a: fn(*(f(v, a) for f in args))
+
+
+# -- expression combinators (separate functions so closures bind correctly)
+
+
+def _const(c: Value) -> Expr:
+    return lambda v, a: c
+
+
+def _binary(op: Callable[[Value, Value], Value], l: Expr, r: Expr) -> Expr:
+    return lambda v, a: op(l(v, a), r(v, a))
+
+
+def _index_expr(base: Expr, key: Expr) -> Expr:
+    return lambda v, a: _index(base(v, a), key(v, a))
+
+
+def _coalesce(l: Expr, r: Expr) -> Expr:
+    def f(v: Value, a: Value) -> Value:
+        x = l(v, a)
+        return r(v, a) if x is None else x
+
+    return f
+
+
+def _or(l: Expr, r: Expr) -> Expr:
+    return lambda v, a: _bool(l(v, a), "'or'") or _bool(r(v, a), "'or'")
+
+
+def _and(l: Expr, r: Expr) -> Expr:
+    return lambda v, a: _bool(l(v, a), "'and'") and _bool(r(v, a), "'and'")
+
+
+# -- stages
+
+
+def _filter(pred: Expr) -> Stage:
+    def run(it: Iterator[Value]) -> Iterator[Value]:
+        for v in it:
+            if _bool(pred(v, None), "filter()"):
+                yield v
+
+    return run
+
+
+def _map(f: Expr) -> Stage:
+    def run(it: Iterator[Value]) -> Iterator[Value]:
+        for v in it:
+            yield f(v, None)
+
+    return run
+
+
+def _expand(f: Expr) -> Stage:
+    def run(it: Iterator[Value]) -> Iterator[Value]:
+        for v in it:
+            yield from _need(f(v, None), "array", "expand()")
+
+    return run
+
+
+def _take(n: int) -> Stage:
+    def run(it: Iterator[Value]) -> Iterator[Value]:
+        if n == 0:
+            return  # upstream is never pulled
+        for i, v in enumerate(it, 1):
+            yield v
+            if i == n:
+                return  # upstream is not pulled again
+
+    return run
+
+
+def _fold(step: Expr, init: Expr, key: Expr | None, emit_each: bool) -> Stage:
+    """acc (emit_each=False) and scan (emit_each=True), optionally grouped."""
+
+    def run(it: Iterator[Value]) -> Iterator[Value]:
+        start = init(None, None)
+        if key is None:
+            acc = start
+            for v in it:
+                acc = step(v, acc)
+                if emit_each:
+                    yield acc
+            if not emit_each:
+                yield acc
+            return
+        groups: dict[str, list[Value]] = {}  # canon(key) -> [key, acc]; first-seen order
+        for v in it:
+            k = key(v, None)
+            g = groups.setdefault(_canon(k), [k, start])
+            g[1] = step(v, g[1])
+            if emit_each:
+                yield {"key": g[0], "value": g[1]}
+        if not emit_each:
+            for k, acc in groups.values():
+                yield {"key": k, "value": acc}
+
+    return run
+
+
+def _sugar_min(e: Expr) -> tuple[Expr, Expr]:
+    def step(v: Value, a: Value) -> Value:
+        x = e(v, None)
+        return x if a is None or _less(x, a) else a
+
+    return step, _const(None)
+
+
+def _sugar_max(e: Expr) -> tuple[Expr, Expr]:
+    def step(v: Value, a: Value) -> Value:
+        x = e(v, None)
+        return x if a is None or _less(a, x) else a
+
+    return step, _const(None)
+
+
+_SUGAR: dict[str, Callable[[Any], tuple[Expr, Expr]]] = {
+    "sum": lambda e: ((lambda v, a: _ARITH["+"](a, _need(e(v, None), "number", "sum()"))), _const(_ZERO)),
+    "count": lambda _: ((lambda v, a: _C.add(a, _ONE)), _const(_ZERO)),
+    "min": _sugar_min,
+    "max": _sugar_max,
+}
+
+
+# --------------------------------------------------------------------------
+# Public API
+# --------------------------------------------------------------------------
+
+
+def compile_program(src: str) -> Stage:
+    return Parser(src).program()
+
+
+def run_values(src: str, values: Iterable[Value]) -> Iterator[Value]:
+    """Run a program over host values (converted lazily; ints become Jelq integers)."""
+    return compile_program(src)(from_host(v) for v in values)
+
+
+def run_lines(src: str, lines: Iterable[str]) -> Iterator[Value]:
+    """Run a program over NDJSON text lines. Errors carry the input line number."""
+    program = compile_program(src)  # parse errors surface before any input is read
+    lineno = 0
+
+    def source() -> Iterator[Value]:
+        nonlocal lineno
+        for line in lines:
+            lineno += 1
+            text = line.strip()
+            if text:
+                yield decode_record(text)
+
+    def guarded() -> Iterator[Value]:
+        try:
+            yield from program(source())
+        except JelqError as e:
+            raise JelqError(f"input line {lineno}: {e}") from None
+        except decimal.DecimalException as e:  # exactness guard: an interpreter bug, never data loss
+            raise JelqError(f"input line {lineno}: internal exactness check failed: {e!r}") from None
+
+    return guarded()
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print("usage: jelq PROGRAM [FILE ...]   (NDJSON in, NDJSON out)", file=sys.stderr)
+        return 2
+    src, paths = argv[1], argv[2:]
+    try:
+        compile_program(src)
+    except JelqError as e:
+        print(f"jelq: {e}", file=sys.stderr)
+        return 2
+
+    def lines() -> Iterator[str]:
+        if not paths:
+            yield from sys.stdin  # TextIOWrapper returns each line as soon as it arrives on a pipe
+        for p in paths:
+            with open(p, encoding="utf-8") as f:
+                yield from f
+
+    out = sys.stdout
+    try:
+        for v in run_lines(src, lines()):
+            out.write(encode_record(v) + "\n")
+            out.flush()  # progressive: each result is visible downstream immediately
+    except JelqError as e:
+        print(f"jelq: {e}", file=sys.stderr)
+        return 1
+    except BrokenPipeError:
+        sys.stderr.close()  # downstream closed (e.g. `| head`); not an error
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
