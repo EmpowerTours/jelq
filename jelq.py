@@ -24,6 +24,7 @@ import calendar
 import datetime
 import decimal
 import json
+import os
 import re
 import sys
 from collections.abc import Callable, Iterable, Iterator
@@ -98,6 +99,10 @@ _SMALL_HEX = 512  # hex digits converted directly; ~617 decimal digits, far belo
 # needs a billion digits. Numbers written in exponent form may not exceed this
 # magnitude. Plainly written numbers have no limit (their cost is their length).
 MAX_EXPONENT = 10_000
+
+# Expression nesting limit. Real programs stay under ~10 levels; deeper input would
+# otherwise exhaust Python's recursion limit (about 120 nested parentheses).
+MAX_NESTING = 64
 
 
 def _norm(d: Decimal) -> Decimal:
@@ -205,7 +210,18 @@ def equal(a: Value, b: Value) -> bool:
     return a == b
 
 
-_encode_str = json.encoder.encode_basestring  # C implementation; same text as json.dumps(s, ensure_ascii=False)
+_encode_basestring = json.encoder.encode_basestring  # C implementation; = json.dumps(s, ensure_ascii=False)
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _encode_str(s: str) -> str:
+    """JSON string text. Lone surrogates (valid JSON "\\ud800", not encodable as UTF-8) stay escaped."""
+    t = _encode_basestring(s)
+    if not t.isascii() and _SURROGATE.search(t):  # isascii() is a fast C check
+        t = _SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", t)
+    return t
+
+
 _LITERALS = {None: "null", True: "true", False: "false"}
 
 
@@ -530,7 +546,7 @@ _BUILTINS: dict[str, tuple[int, Callable[..., Value]]] = {
     "keys": (1, lambda v: list(_need(v, "object", "keys()"))),
     "has": (2, _b_has),
     "type": (1, typeof),
-    "test": (2, lambda s, pat: _regex(pat).search(_need(s, "string", "test()")) is not None),
+    "test": (2, lambda s, pat: None),  # parsed specially in Parser.call: the pattern must be a literal
     "split": (2, lambda s, sep: _b_split(s, sep)),
     "join": (2, lambda a, sep: _b_join(a, sep)),
     "startswith": (2, lambda s, x: _need(s, "string", "startswith()").startswith(_need(x, "string", "startswith()"))),
@@ -545,16 +561,12 @@ _BUILTINS: dict[str, tuple[int, Callable[..., Value]]] = {
 # -- strings
 
 
-@lru_cache(maxsize=128)
 def _compile_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a test() pattern. Called at parse time only: patterns are literals in the program."""
     try:
         return re.compile(pattern)
-    except re.error as e:
-        raise JelqError(f"invalid regex {pattern!r}: {e}") from None
-
-
-def _regex(pat: Value) -> re.Pattern[str]:
-    return _compile_regex(_need(pat, "string", "test()"))
+    except (re.error, OverflowError, RecursionError, ValueError) as e:
+        raise JelqError(f"invalid regex {pattern[:40]!r}: {e}") from None
 
 
 def _b_split(s: Value, sep: Value) -> list[str]:
@@ -575,12 +587,14 @@ def _b_join(a: Value, sep: Value) -> str:
 # -- dates. Exact: fractional seconds stay exact decimals. A time without a
 # timezone is ambiguous, so it is an error rather than a guess.
 
-_ISO_DATE = re.compile(
-    r"(?P<y>\d{4})-(?P<mo>\d{2})-(?P<d>\d{2})"
-    r"(?:[T ](?P<h>\d{2}):(?P<mi>\d{2})(?::(?P<s>\d{2})(?P<f>\.\d+)?)?"
-    r"(?P<tz>Z|z|[+-]\d{2}:\d{2}))?"
+_ISO_DATE = re.compile(  # [0-9], not \d: \d also matches non-ASCII digits such as Arabic-Indic
+    r"(?P<y>[0-9]{4})-(?P<mo>[0-9]{2})-(?P<d>[0-9]{2})"
+    r"(?:[Tt ](?P<h>[0-9]{2}):(?P<mi>[0-9]{2})(?::(?P<s>[0-9]{2})(?P<f>\.[0-9]+)?)?"
+    r"(?P<tz>[Zz]|[+-][0-9]{2}:[0-9]{2}))?"
 )
-_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+_FIRST_SECOND = -62135596800  # 0001-01-01T00:00:00Z
+_LAST_SECOND = 253402300799  # 9999-12-31T23:59:59Z
+_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC)
 
 
 def _b_fromdate(v: Value) -> Decimal:
@@ -588,7 +602,11 @@ def _b_fromdate(v: Value) -> Decimal:
     s = _need(v, "string", "fromdate()")
     m = _ISO_DATE.fullmatch(s)
     if not m:
-        hint = " (add a timezone such as Z)" if re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}.*", s) else ""
+        hint = (
+            " (add a timezone such as Z)"
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}.*", s)
+            else ""
+        )
         raise JelqError(f"fromdate() cannot parse {s[:40]!r}{hint}")
     g = m.groupdict()
     try:
@@ -600,8 +618,11 @@ def _b_fromdate(v: Value) -> Decimal:
     seconds = calendar.timegm(dt.timetuple())
     tz = g["tz"]
     if tz and tz not in ("Z", "z"):
+        hours, minutes = int(tz[1:3]), int(tz[4:6])
+        if hours > 23 or minutes > 59:
+            raise JelqError(f"fromdate() invalid timezone offset {tz!r} in {s[:40]!r}")
         sign = 1 if tz[0] == "+" else -1
-        seconds -= sign * (int(tz[1:3]) * 3600 + int(tz[4:6]) * 60)
+        seconds -= sign * (hours * 3600 + minutes * 60)
     result = Decimal(seconds)
     if g["f"]:
         result = _C.add(result, Decimal("0" + g["f"]))
@@ -611,14 +632,12 @@ def _b_fromdate(v: Value) -> Decimal:
 def _b_todate(v: Value) -> str:
     """Exact seconds since the epoch -> ISO 8601 UTC text, keeping any fraction exactly."""
     x = _need(v, "number", "todate()")
+    # Range check before int(): int() of a million-digit number is quadratic.
+    if not _FIRST_SECOND <= x < _LAST_SECOND + 1:
+        raise JelqError(f"todate() out of range (years 0001-9999): {_short(x)}")
     whole = _floor_divmod(x, _ONE)[0]
     frac = _C.subtract(x, whole)
-    try:
-        dt = _EPOCH + datetime.timedelta(seconds=int(whole))
-    except OverflowError:
-        raise JelqError(f"todate() out of range: {_short(x)}") from None
-    if not 1 <= dt.year <= 9999:
-        raise JelqError(f"todate() out of range: {_short(x)}")
+    dt = _EPOCH + datetime.timedelta(seconds=int(whole))
     frac_text = _fmt(frac)[1:] if frac else ""  # "0.250" -> ".250"
     # Explicit fields: strftime("%Y") gives "286", not ISO "0286", for years < 1000 on glibc.
     return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}{frac_text}Z"
@@ -651,6 +670,7 @@ _HARD_KEYWORDS = {"with", "by", "if", "then", "else", "and", "or", "not", "true"
 class Parser:
     def __init__(self, src: str) -> None:
         self.src = src
+        self.depth = 0
         self.toks = tokenize(src)
         self.i = 0
         self.acc_scope = False  # True only while parsing an acc/scan step
@@ -740,7 +760,19 @@ class Parser:
         return self.expr() if self.accept("by") else None
 
     # -- expressions, lowest precedence first
+    def nest(self) -> None:
+        self.depth += 1
+        if self.depth > MAX_NESTING:
+            self.fail(f"program nested too deeply (limit {MAX_NESTING} levels)")
+
     def expr(self) -> Expr:
+        self.nest()
+        try:
+            return self._expr()
+        finally:
+            self.depth -= 1
+
+    def _expr(self) -> Expr:
         left = self.or_()
         while self.accept("??"):
             right = self.or_()
@@ -763,7 +795,9 @@ class Parser:
 
     def not_(self) -> Expr:
         if self.accept("not"):
+            self.nest()
             x = self.not_()
+            self.depth -= 1
             return lambda v, a: not _bool(x(v, a), "'not'")
         return self.compare()
 
@@ -795,7 +829,9 @@ class Parser:
 
     def unary(self) -> Expr:
         if self.accept("-"):
+            self.nest()
             x = self.unary()
+            self.depth -= 1
             return lambda v, a: _norm(_C.minus(_need(x(v, a), "number", "unary '-'")))
         return self.postfix(self.primary())
 
@@ -909,6 +945,18 @@ class Parser:
     def call(self) -> Expr:
         name = self.next()
         self.expect("(")
+        if name.text == "test":  # test(s, "literal"): data must never supply a regex (ReDoS)
+            subject = self.expr()
+            self.expect(",")
+            pt = self.next()
+            if pt.kind != "str":
+                self.fail("test() pattern must be a string literal", pt)
+            try:
+                rx = _compile_regex(self.string_literal(pt))
+            except JelqError as e:
+                self.fail(str(e), pt)
+            self.expect(")")
+            return lambda v, a: rx.search(_need(subject(v, a), "string", "test()")) is not None
         args: list[Expr] = []
         if not self.accept(")"):
             args.append(self.expr())
@@ -1020,17 +1068,24 @@ def _fold(step: Expr, init: Expr, key: Expr | None, emit_each: bool) -> Stage:
     return run
 
 
+def _orderable_value(x: Value, what: str) -> Value:
+    # Checked on every value, so a null fails the same way wherever it appears in the stream.
+    if typeof(x) not in ("number", "string"):
+        raise JelqError(f"{what} expects numbers or strings, got {typeof(x)}")
+    return x
+
+
 def _sugar_min(e: Expr) -> tuple[Expr, Expr]:
     def step(v: Value, a: Value) -> Value:
-        x = e(v, None)
-        return x if a is None or _less(x, a) else a
+        x = _orderable_value(e(v, None), "min()")
+        return x if a is None or _less(x, a) else a  # a is None only before the first value
 
     return step, _const(None)
 
 
 def _sugar_max(e: Expr) -> tuple[Expr, Expr]:
     def step(v: Value, a: Value) -> Value:
-        x = e(v, None)
+        x = _orderable_value(e(v, None), "max()")
         return x if a is None or _less(a, x) else a
 
     return step, _const(None)
@@ -1050,7 +1105,10 @@ _SUGAR: dict[str, Callable[[Any], tuple[Expr, Expr]]] = {
 
 
 def compile_program(src: str) -> Stage:
-    return Parser(src).program()
+    try:
+        return Parser(src).program()
+    except RecursionError:  # backstop; MAX_NESTING should make this unreachable
+        raise JelqError("program nested too deeply") from None
 
 
 def run_values(src: str, values: Iterable[Value]) -> Iterator[Value]:
@@ -1058,8 +1116,11 @@ def run_values(src: str, values: Iterable[Value]) -> Iterator[Value]:
     return compile_program(src)(from_host(v) for v in values)
 
 
-def run_lines(src: str, lines: Iterable[str]) -> Iterator[Value]:
-    """Run a program over NDJSON text lines. Errors carry the input line number."""
+def run_lines(src: str, lines: Iterable[str] | Iterable[bytes]) -> Iterator[Value]:
+    """Run a program over NDJSON lines (str, or bytes decoded as strict UTF-8).
+
+    Errors carry the input line number.
+    """
     program = compile_program(src)  # parse errors surface before any input is read
     lineno = 0
 
@@ -1067,6 +1128,11 @@ def run_lines(src: str, lines: Iterable[str]) -> Iterator[Value]:
         nonlocal lineno
         for line in lines:
             lineno += 1
+            if isinstance(line, bytes):
+                try:
+                    line = line.decode("utf-8")
+                except UnicodeDecodeError as e:
+                    raise JelqError(f"not valid UTF-8 (byte {e.start + 1})") from None
             text = line.strip()
             if text:
                 yield decode_record(text)
@@ -1078,6 +1144,8 @@ def run_lines(src: str, lines: Iterable[str]) -> Iterator[Value]:
             raise JelqError(f"input line {lineno}: {e}") from None
         except decimal.DecimalException as e:  # exactness guard: an interpreter bug, never data loss
             raise JelqError(f"input line {lineno}: internal exactness check failed: {e!r}") from None
+        except RecursionError:
+            raise JelqError(f"input line {lineno}: value nested too deeply") from None
 
     return guarded()
 
@@ -1127,10 +1195,13 @@ def _parse_args(argv: list[str]) -> tuple[str, list[str]] | int:
                 print("jelq: -f needs a file name", file=sys.stderr)
                 return 2
             try:
-                with open(args[1], encoding="utf-8") as f:
-                    src = f.read()
+                with open(args[1], "rb") as f:
+                    src = f.read().decode("utf-8")
             except OSError as e:
                 print(f"jelq: cannot read program file: {e}", file=sys.stderr)
+                return 2
+            except UnicodeDecodeError as e:
+                print(f"jelq: program file is not valid UTF-8 (byte {e.start + 1})", file=sys.stderr)
                 return 2
             args = args[2:]
             continue
@@ -1162,26 +1233,32 @@ def main(argv: list[str]) -> int:
             print(e.pointer(), file=sys.stderr)
         return 2
 
-    def lines() -> Iterator[str]:
+    # Bytes in, bytes out: NDJSON is UTF-8 by definition, whatever the locale says.
+    def lines() -> Iterator[bytes]:
         if not paths:
-            yield from sys.stdin  # TextIOWrapper returns each line as soon as it arrives on a pipe
+            yield from sys.stdin.buffer  # each line is returned as soon as it arrives on a pipe
         for p in paths:
-            with open(p, encoding="utf-8") as f:
+            with open(p, "rb") as f:
                 yield from f
 
-    out = sys.stdout
+    out = sys.stdout.buffer
     try:
         for v in run_lines(src, lines()):
-            out.write(encode_record(v) + "\n")
+            out.write(encode_record(v).encode("utf-8") + b"\n")
             out.flush()  # progressive: each result is visible downstream immediately
     except JelqError as e:
         print(f"jelq: {e}", file=sys.stderr)
         return 1
+    except BrokenPipeError:
+        # Downstream closed (e.g. `| head`): not an error. Point stdout at /dev/null so the
+        # interpreter's final flush cannot fail and turn the exit status into 120.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
     except OSError as e:
-        if isinstance(e, BrokenPipeError):
-            sys.stderr.close()  # downstream closed (e.g. `| head`); not an error
-            return 0
         print(f"jelq: {e}", file=sys.stderr)  # e.g. an input file that does not exist
+        return 1
+    except MemoryError:
+        print("jelq: out of memory (see SPEC.md §5 on resource use)", file=sys.stderr)
         return 1
     return 0
 

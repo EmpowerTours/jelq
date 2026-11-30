@@ -115,6 +115,8 @@ class Gen:
         if choice < 0.8:
             return f"{self.expr(d, acc)}.{r.choice(FIELDS)}"
         name = r.choice(list(BUILTINS))
+        if name == "test":  # the pattern must be a string literal
+            return f"test({self.expr(d, acc)}, {self.string()})"
         return f"{name}(" + ", ".join(self.expr(d, acc) for _ in range(BUILTINS[name])) + ")"
 
     def stage(self) -> str:

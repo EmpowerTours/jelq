@@ -125,12 +125,12 @@ Builtins (fixed arity; there are no user-defined functions):
 | `keys(x)` | object → array of keys, in input order |
 | `has(o, k)` | object, String → boolean |
 | `type(x)` | `"null" "boolean" "number" "string" "array" "object"` |
-| `test(s, re)` | String, regex (Python `re` syntax) → whether `re` matches anywhere in `s` |
+| `test(s, "re")` | String → whether the regex (Python `re` syntax) matches anywhere in `s`. The pattern must be a **string literal**: it is compiled when the program is parsed, so a bad pattern is a parse error, and data can never supply a pattern |
 | `split(s, sep)` | String, non-empty literal separator → array of strings |
 | `join(a, sep)` | array of **strings**, String → String (numbers are not converted implicitly; use `str`) |
 | `startswith(s, p)`, `endswith(s, p)` | String, String → boolean |
 | `lower(s)`, `upper(s)` | String → String |
-| `fromdate(s)` | ISO 8601 `YYYY-MM-DD` or `YYYY-MM-DD[T ]HH:MM[:SS[.fff…]]` **with** `Z` or `±HH:MM` → exact seconds since 1970-01-01T00:00:00Z. Fractional seconds stay exact (nanoseconds and beyond). A date-time without a timezone is **E**, never a guess |
+| `fromdate(s)` | ISO 8601 / RFC 3339 `YYYY-MM-DD` or `YYYY-MM-DD[Tt ]HH:MM[:SS[.fff…]]` **with** `Z`/`z` or `±HH:MM` (HH ≤ 23, MM ≤ 59), ASCII digits only → exact seconds since 1970-01-01T00:00:00Z. Fractional seconds stay exact (nanoseconds and beyond). A date-time without a timezone is **E**, never a guess |
 | `todate(x)` | seconds → `YYYY-MM-DDTHH:MM:SS[.fff…]Z`, fraction kept exactly; years 0001–9999 |
 
 Half to even ("banker's rounding") is the one rounding mode. A tie rounds to the even
@@ -182,7 +182,8 @@ count   ≡ acc $acc + 1 with 0
 min(e)  ≡ acc (if $acc == null or e < $acc then e else $acc) with null
 max(e)  ≡ acc (if $acc == null or e > $acc then e else $acc) with null
 ```
-`by K` carries over unchanged.
+`by K` carries over unchanged. For `min`/`max`, every value of `e` must be a number or a
+string, otherwise **E**, wherever it appears in the stream. An empty stream gives `null`.
 
 **Demand (I2, operational).** Evaluation is pull-based. A stage reads an input element
 only when its consumer asks for the next output. It reads only as many as it needs to
@@ -207,15 +208,40 @@ Parse errors (bad syntax, `$acc` outside a step, chained comparisons, unknown na
 wrong arity, duplicate object keys) are reported before any input is read. Runtime
 errors stop the run and report the input line number. Jelq never skips a bad record and
 never substitutes a default. Output already emitted stays emitted, because the stream
-is progressive. CLI exit codes: 0 ok, 1 runtime error, 2 parse or usage error.
+is progressive. CLI exit codes: 0 ok, 1 runtime error, 2 parse or usage error. If the
+reader of the output goes away (`jelq … | head`), Jelq stops quietly with status 0.
+
+**Fail-closed guarantee.** For any program and any input, the interpreter either completes
+or raises a Jelq error with a message. A raw host-language exception is a bug. This is
+checked by `tests/fuzz.py` and by `tests/test_audit.py`. The edges that once leaked are
+covered by name:
+- expressions nested more than 64 levels deep are a parse error;
+- values nested deeper than the host can recurse are a runtime error;
+- running out of memory is reported, not dumped.
+
+**Text.** Input and program files are UTF-8, decoded strictly whatever the locale says.
+Invalid UTF-8 is **E** and names the line. A lone surrogate written as a JSON escape
+(`"\ud800"`) is valid JSON. It is kept, and printed back as the same escape. Output is
+always valid UTF-8.
+
+## 5b. Resource use
+
+Jelq bounds what **data** can make it do. A number in exponent notation is limited to
+10^±10000. Each arithmetic step adds at most the digits of its operands. Memory is
+O(record + accumulator state). The work per record is therefore bounded by the size of
+the record and the program.
+
+A **program** can still ask for unbounded work. `acc $acc * $acc with 3` squares its
+accumulator on every record, so the digit count doubles each time. A regex literal with
+nested quantifiers, like `"(a+)+$"`, can backtrack exponentially on hostile text. These
+are properties of the program, like an infinite loop in any language. If you run
+programs you did not write, run them under OS limits, e.g.
+`timeout 60 sh -c 'ulimit -v 2000000; jelq …'`.
 
 ## 6. Deliberately excluded
 
 Binary floats · implicit rounding or rounding modes other than half-even · user
 functions, variables (except `$acc`), recursion, loops · sort, unique, distinct,
 slurp, or any operation that needs the whole stream · string formatting · local time
-zones and calendars · array concatenation · exponentiation (it would allow unbounded
-output growth from tiny input).
-
-Regular expressions use Python's backtracking engine. A pathological pattern can be slow
-on adversarial input. The pattern comes from the program author, never from the data.
+zones and calendars · array concatenation · an exponentiation operator (repeated
+squaring is still possible through `acc`; see §5b).

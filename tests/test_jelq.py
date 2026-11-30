@@ -313,7 +313,7 @@ def test_string_functions() -> None:
     assert run('[startswith(.msg, "Transfer"), endswith(.msg, "failed"), lower("AbC"), upper("ab")]', rec) == [
         [True, True, "abc", "AB"]
     ]
-    raises(lambda: run('test(.msg, "[")', rec), "invalid regex")
+    raises(lambda: compile_program('test(.msg, "[")'), "invalid regex")
     raises(lambda: run('split(.csv, "")', rec), "must not be empty")
     raises(lambda: run('join([1, 2], ",")', rec), "array of strings")
     raises(lambda: run("lower(1)", rec), "lower() expects string")
@@ -322,7 +322,7 @@ def test_string_functions() -> None:
 def test_dates_match_datetime_oracle() -> None:
     import datetime as dt
 
-    epoch = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+    epoch = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
     rng = random.Random(1970)
     for _ in range(300):
         when = dt.datetime(
@@ -636,7 +636,7 @@ def test_cli_options() -> None:
 
     import jelq
 
-    # tomllib is 3.11+; the package supports 3.10, so read the version with a regex.
+    # Read the version with a regex (no TOML parser needed).
     version = re.search(r'^version = "([^"]+)"', (ROOT / "pyproject.toml").read_text(), re.MULTILINE).group(1)
     assert jelq.__version__ == version
     assert _cli("--version").stdout.strip() == f"jelq {version}"

@@ -17,7 +17,7 @@ differ on purpose, as described.
 | running total | `jq -n 'foreach inputs as $x (0; . + $x.v)'` | `scan $acc + .v with 0` |
 | string → number | `.n \| tonumber` | `num(.n)` (exact; `int(.n)` for integers and `0x…` hex) |
 | number → string | `.v \| tostring` | `str(.v)` |
-| regex match | `.s \| test("re")` | `test(.s, "re")` |
+| regex match | `.s \| test("re")` | `test(.s, "re")` (the pattern must be a string literal) |
 | split / join | `.s \| split(",") \| join("-")` | `join(split(.s, ","), "-")` |
 | lowercase | `.s \| ascii_downcase` | `lower(.s)` |
 | ISO date → seconds | `.t \| fromdateiso8601` | `fromdate(.t)` (also keeps fractional seconds exactly) |

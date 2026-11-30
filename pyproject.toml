@@ -7,7 +7,7 @@ name = "jelq"
 version = "0.3.0"
 description = "A small streaming pipeline language for NDJSON with exact decimal arithmetic"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = []
 keywords = ["json", "ndjson", "jq", "decimal", "streaming", "cli"]
 classifiers = [
@@ -25,7 +25,7 @@ py-modules = ["jelq"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py311"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
