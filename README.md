@@ -4,6 +4,7 @@ A small pipeline language for NDJSON streams. Numbers are exact decimals (wei, I
 and the stream is never buffered. It either gives the exact answer or stops and names the line.
 Spec: [SPEC.md](SPEC.md). Interpreter: one file, `jelq.py`, standard library only (Python ≥ 3.11).
 Coming from jq? See [docs/jq-users.md](docs/jq-users.md). Worked examples: [examples/](examples/).
+Case study on real data: [rounding in ERC-4626 vaults on Monad](casestudy/README.md) (2,100 deposits reproduced exactly from public chain data).
 
 ```sh
 pip install .                       # from a checkout; gives you the `jelq` command
