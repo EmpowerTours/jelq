@@ -1,4 +1,4 @@
-# Jelq 0.2 — Specification
+# Jelq 0.3 — Specification
 
 Jelq is a pipeline language over a stream of JSON records (NDJSON). It has two invariants,
 and anything that would break either one is left out of the language:

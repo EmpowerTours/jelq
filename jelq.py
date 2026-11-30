@@ -36,7 +36,7 @@ Expr = Callable[[Value, Value], Value]  # (input, $acc) -> value
 Stage = Callable[[Iterator[Value]], Iterator[Value]]
 
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 class JelqError(Exception):

@@ -3,9 +3,13 @@
 A small pipeline language for NDJSON streams. Numbers are exact decimals (wei, IDs, prices),
 and the stream is never buffered. It either gives the exact answer or stops and names the line.
 Spec: [SPEC.md](SPEC.md). Interpreter: one file, `jelq.py`, standard library only (Python ≥ 3.10).
+Coming from jq? See [docs/jq-users.md](docs/jq-users.md). Worked examples: [examples/](examples/).
 
 ```sh
-python3 jelq.py PROGRAM [FILE ...]      # NDJSON in (files or stdin), NDJSON out
+pip install .                       # from a checkout; gives you the `jelq` command
+jelq PROGRAM [FILE ...]             # NDJSON in (files or stdin), NDJSON out
+jelq -f program.jelq data.ndjson    # program from a file
+jelq --help                         # stages, builtins, number rules
 ```
 
 ```sh
@@ -24,6 +28,9 @@ jelq 'map({sku: .sku, avg: div(num(.total), .count, 2)})'
 # Progressive refinement: a running total after every record, as strings for JS consumers
 tail -f ticks.ndjson | jelq 'filter(.side == "buy") |> scan $acc + .qty with 0 |> map(str(.))'
 
+# Log lines about failed payouts, with exact millisecond timestamps
+jelq 'filter(test(lower(.msg), "payout failed")) |> map({at: fromdate(.ts), msg: .msg})'
+
 # take() terminates even on an infinite stream
 yes '{"n":1}' | jelq 'scan $acc + .n with 0 |> take(3)'
 ```
@@ -38,6 +45,11 @@ applies, is defined in SPEC.md §4.
   `div(1, 3, 2)` → `0.33` or `round(x, 2)`, both half to even.
 - There is no digit cap: two 4-million-digit integers sum in 0.14 s (SPEC.md §1).
 
+**Strings and dates:**
+- `test`, `split`, `join`, `startswith`, `endswith`, `lower`, `upper`.
+- `fromdate` and `todate` convert ISO 8601 dates to and from exact seconds. Nanoseconds
+  survive. A time with no timezone is an error, never a guess.
+
 What it will not do: binary floats, implicit rounding, truthiness (`filter(.x)` needs a
 boolean), sorting or anything else that needs the whole stream.
 
@@ -47,7 +59,7 @@ boolean), sorting or anything else that needs the whole stream.
 python3 tests/test_jelq.py      # or: pytest tests/
 ```
 
-There are 46 tests (a few seconds), in four groups:
+There are 53 tests (a few seconds), in five groups:
 
 - **Exact integers:** 2⁵³+1 round-trips byte for byte, every operator matches Python `int`
   on random 300-digit numbers, million-digit inputs work, and uint256 and hex conversion
@@ -58,7 +70,13 @@ There are 46 tests (a few seconds), in four groups:
 - **Streaming:** `take` pulls exactly what it needs from an infinite source, and the first
   output arrives before later input is read. Peak memory is flat from 5k to 50k records,
   with a negative control. The CLI emits output while stdin is still open.
-- **Semantics:** grouping, empty streams, strict typing, error line numbers, and parse errors.
+- **Semantics:** grouping, empty streams, strict typing, error line numbers, parse errors
+  with a caret, CLI options, string and date functions (dates checked against Python
+  `datetime` arithmetic), and the examples.
+- **Fuzzing:** `python3 tests/fuzz.py N SEED` generates random programs and records. The only
+  error allowed is a clean Jelq error; output must never contain a float, must survive an
+  encode/decode round trip, and must be deterministic. 100,000 programs over 4 seeds:
+  0 violations. A short run is part of the suite.
 
 ## Comparison with jq, gojq, jaq
 
