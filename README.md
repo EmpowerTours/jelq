@@ -87,3 +87,9 @@ See [bench/RESULTS.md](bench/RESULTS.md). The short version:
   prints a wrong amount on the other 8 (`0.9999999999999999`, `7.000000000000001`,
   `5001275192.630049`).
 - At 1M records Jelq is about as fast as jq and gojq, and about 2× slower than jaq.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT),
+at your option. Unless you explicitly state otherwise, any contribution you submit for inclusion
+in this project is dual licensed as above, without additional terms or conditions.
