@@ -57,7 +57,9 @@ def generate(path: Path, n: int, seed: int = 143) -> dict[str, Any]:
         for i in range(n):
             amount = rng.randrange(10**24)
             acct = f"0x{rng.randrange(1000):040x}"
-            f.write(f'{{"id":"{1_400_000_000_000_000_000 + i}","acct":"{acct}","amount":{amount},"block":{20_000_000 + i // 50}}}\n')
+            f.write(
+                f'{{"id":"{1_400_000_000_000_000_000 + i}","acct":"{acct}","amount":{amount},"block":{20_000_000 + i // 50}}}\n'
+            )
             total += amount
             groups[acct] = groups.get(acct, 0) + amount
             if amount > THRESHOLD:
@@ -96,7 +98,13 @@ def timed(cmd: list[str], out_path: Path) -> tuple[float, int]:
     """Wall seconds and peak RSS (KB) via GNU time."""
     with tempfile.NamedTemporaryFile("r", suffix=".time") as tf, out_path.open("w") as out:
         t = time.perf_counter()
-        p = subprocess.run(["/usr/bin/time", "-f", "%M", "-o", tf.name, *cmd], stdout=out, stderr=subprocess.PIPE, timeout=1800, check=False)
+        p = subprocess.run(
+            ["/usr/bin/time", "-f", "%M", "-o", tf.name, *cmd],
+            stdout=out,
+            stderr=subprocess.PIPE,
+            timeout=1800,
+            check=False,
+        )
         wall = time.perf_counter() - t
         if p.returncode != 0:
             raise RuntimeError(f"{cmd[0]} failed: {p.stderr.decode()[-300:]}")
@@ -139,10 +147,20 @@ def main() -> None:
                 walls.append(w)
                 rss.append(m)
             ok = check(name, tool, out_path, oracle[name])
-            r = {"program": name, "tool": tool, "wall_s": statistics.median(walls), "walls": walls,
-                 "peak_rss_mb": max(rss) / 1024, "correct": ok, "cmd": command(tool, name, data)[-2]}
+            r = {
+                "program": name,
+                "tool": tool,
+                "wall_s": statistics.median(walls),
+                "walls": walls,
+                "peak_rss_mb": max(rss) / 1024,
+                "correct": ok,
+                "cmd": command(tool, name, data)[-2],
+            }
             runs.append(r)
-            print(f"{name:24} {tool:14} {r['wall_s']:7.2f}s  {r['peak_rss_mb']:7.1f} MB  {'exact' if ok else 'WRONG'}", flush=True)
+            print(
+                f"{name:24} {tool:14} {r['wall_s']:7.2f}s  {r['peak_rss_mb']:7.1f} MB  {'exact' if ok else 'WRONG'}",
+                flush=True,
+            )
 
     # Memory vs stream length: streamed sum on 1/10 of the data.
     small = data_dir / f"transfers_{n // 10}.ndjson"
@@ -150,28 +168,66 @@ def main() -> None:
     scaling = {}
     for tool in TOOLS:
         _, m_small = timed(command(tool, "streamed sum", small), out_path)
-        scaling[tool] = (m_small / 1024, next(r["peak_rss_mb"] for r in runs if r["tool"] == tool and r["program"] == "streamed sum"))
+        scaling[tool] = (
+            m_small / 1024,
+            next(r["peak_rss_mb"] for r in runs if r["tool"] == tool and r["program"] == "streamed sum"),
+        )
 
     latency = {}
-    for tool, flags in [("jelq", []), ("jq-1.8.2", []), ("jq-1.8.2", ["--unbuffered"]),
-                        ("gojq-0.12.20", []), ("jaq-3.2.0", [])]:
+    for tool, flags in [
+        ("jelq", []),
+        ("jq-1.8.2", []),
+        ("jq-1.8.2", ["--unbuffered"]),
+        ("gojq-0.12.20", []),
+        ("jaq-3.2.0", []),
+    ]:
         latency[f"{tool} {' '.join(flags)}".strip()] = first_output_latency(tool, flags)
 
-    machine = subprocess.run(["sh", "-c", "grep -m1 'model name' /proc/cpuinfo | cut -d: -f2"], capture_output=True, text=True, check=False).stdout.strip()
+    machine = subprocess.run(
+        ["sh", "-c", "grep -m1 'model name' /proc/cpuinfo | cut -d: -f2"], capture_output=True, text=True, check=False
+    ).stdout.strip()
     out = HERE / "results"
     out.mkdir(exist_ok=True)
-    (out / "perf.json").write_text(json.dumps({"n": n, "size_mb": size_mb, "machine": machine, "runs": runs,
-                                               "rss_scaling": scaling, "first_output_s": latency}, indent=1))
-    md = [f"{n:,} records, {size_mb:.0f} MB, {machine}, {os.cpu_count()} threads, median of {REPS} runs.", "",
-          "| Program | Tool | Time | Records/s | Peak RSS | Output |", "|---|---|---|---|---|---|"]
+    (out / "perf.json").write_text(
+        json.dumps(
+            {
+                "n": n,
+                "size_mb": size_mb,
+                "machine": machine,
+                "runs": runs,
+                "rss_scaling": scaling,
+                "first_output_s": latency,
+            },
+            indent=1,
+        )
+    )
+    md = [
+        f"{n:,} records, {size_mb:.0f} MB, {machine}, {os.cpu_count()} threads, median of {REPS} runs.",
+        "",
+        "| Program | Tool | Time | Records/s | Peak RSS | Output |",
+        "|---|---|---|---|---|---|",
+    ]
     for r in runs:
-        md.append(f"| {r['program']} | {r['tool']} | {r['wall_s']:.2f} s | {n / r['wall_s']:,.0f} | "
-                  f"{r['peak_rss_mb']:.0f} MB | {'✅ exact' if r['correct'] else '❌ **wrong**'} |")
-    md += ["", f"Peak RSS of streamed sum, {n // 10:,} vs {n:,} records (flat = streaming):", "",
-           "| Tool | small | 10x | ", "|---|---|---|"]
+        md.append(
+            f"| {r['program']} | {r['tool']} | {r['wall_s']:.2f} s | {n / r['wall_s']:,.0f} | "
+            f"{r['peak_rss_mb']:.0f} MB | {'✅ exact' if r['correct'] else '❌ **wrong**'} |"
+        )
+    md += [
+        "",
+        f"Peak RSS of streamed sum, {n // 10:,} vs {n:,} records (flat = streaming):",
+        "",
+        "| Tool | small | 10x | ",
+        "|---|---|---|",
+    ]
     for t, (a, b) in scaling.items():
         md.append(f"| {t} | {a:.0f} MB | {b:.0f} MB |")
-    md += ["", "Time to first result while stdin is still open (pipe, no EOF):", "", "| Tool / flags | First output |", "|---|---|"]
+    md += [
+        "",
+        "Time to first result while stdin is still open (pipe, no EOF):",
+        "",
+        "| Tool / flags | First output |",
+        "|---|---|",
+    ]
     for k, v in latency.items():
         md.append(f"| {k} | {'%.0f ms' % (v * 1000) if v is not None else 'none within 3 s (buffered)'} |")
     (out / "perf.md").write_text("\n".join(md) + "\n")

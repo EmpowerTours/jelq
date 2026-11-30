@@ -252,9 +252,7 @@ def _reject_constant(text: str) -> Value:
     raise JelqError(f"{text} in input (Jelq numbers are exact decimals; NaN/Infinity have no value)")
 
 
-_DECODER = json.JSONDecoder(
-    parse_int=_parse_number, parse_float=_parse_number, parse_constant=_reject_constant
-)
+_DECODER = json.JSONDecoder(parse_int=_parse_number, parse_float=_parse_number, parse_constant=_reject_constant)
 
 
 def decode_record(text: str) -> Value:
@@ -399,8 +397,11 @@ def _exact_div(a: Decimal, b: Decimal) -> Decimal:
 
 
 _HALF_EVEN = decimal.Context(
-    prec=decimal.MAX_PREC, Emax=decimal.MAX_EMAX, Emin=decimal.MIN_EMIN,
-    rounding=decimal.ROUND_HALF_EVEN, traps=[decimal.InvalidOperation, decimal.Overflow],
+    prec=decimal.MAX_PREC,
+    Emax=decimal.MAX_EMAX,
+    Emin=decimal.MIN_EMIN,
+    rounding=decimal.ROUND_HALF_EVEN,
+    traps=[decimal.InvalidOperation, decimal.Overflow],
 )
 
 

@@ -80,8 +80,15 @@ def test_hex_and_decimal_strings_parse_exactly() -> None:
 
 
 def test_decimal_input_is_exact_as_written() -> None:
-    cases = {'{"a":1.5}': "1.5", '{"a":1e3}': "1000", '{"a":1.0}': "1.0", '{"a":0.10}': "0.10",
-             '{"a":1e+21}': "1000000000000000000000", '{"a":-0.00}': "0.00", '{"a":2.5E-3}': "0.0025"}
+    cases = {
+        '{"a":1.5}': "1.5",
+        '{"a":1e3}': "1000",
+        '{"a":1.0}': "1.0",
+        '{"a":0.10}': "0.10",
+        '{"a":1e+21}': "1000000000000000000000",
+        '{"a":-0.00}': "0.00",
+        '{"a":2.5E-3}': "0.0025",
+    }
     for text, want in cases.items():
         assert encode_record(next(iter(run_lines(".a", [text])))) == want, text
     for text in ('{"a":NaN}', '{"a":-Infinity}'):
@@ -154,8 +161,13 @@ def test_operators_match_python_int_oracle_far_beyond_28_digits() -> None:
     # Decimal's default context keeps 28 digits; any operation that bypasses
     # the exact context would round here and fail this oracle.
     rng = random.Random(2026)
-    ops = {"+": lambda a, b: a + b, "-": lambda a, b: a - b, "*": lambda a, b: a * b,
-           "//": lambda a, b: a // b, "%": lambda a, b: a % b}
+    ops = {
+        "+": lambda a, b: a + b,
+        "-": lambda a, b: a - b,
+        "*": lambda a, b: a * b,
+        "//": lambda a, b: a // b,
+        "%": lambda a, b: a % b,
+    }
     prog = "map([.a + .b, .a - .b, .a * .b, .a // .b, .a % .b, -.a, abs(.a), .a < .b, .a == .b])"
     for _ in range(400):
         a = rng.choice([-1, 1]) * rng.getrandbits(rng.choice([1, 8, 100, 1000]))
@@ -173,7 +185,7 @@ def test_no_negative_zero_or_exponent_notation_in_output() -> None:
 
 
 def test_no_operator_can_produce_a_float() -> None:
-    exprs = ["1 + 2", "7 // 2", "7 % 2", "8 / 2", "-3", "abs(-3)", "int(\"10\")", "length([1,2])"]
+    exprs = ["1 + 2", "7 // 2", "7 % 2", "8 / 2", "-3", "abs(-3)", 'int("10")', "length([1,2])"]
     for e in exprs:
         (v,) = run(f"map({e})", "null")
         assert type(v) is Decimal and v.is_finite(), (e, v)
@@ -187,7 +199,11 @@ def test_no_operator_can_produce_a_float() -> None:
 def _rand_decimal(rng: random.Random) -> str:
     digits = str(rng.getrandbits(rng.choice([1, 10, 64, 300])))
     places = rng.choice([0, 0, 1, 2, 5, 18, 40])
-    text = digits if places == 0 else (digits.rjust(places + 1, "0")[:-places] + "." + digits.rjust(places + 1, "0")[-places:])
+    text = (
+        digits
+        if places == 0
+        else (digits.rjust(places + 1, "0")[:-places] + "." + digits.rjust(places + 1, "0")[-places:])
+    )
     return ("-" if rng.random() < 0.5 else "") + text
 
 
@@ -226,13 +242,18 @@ def test_money_examples_that_floats_get_wrong() -> None:
     assert one(".p * .q", '{"p":19.99,"q":3}') == "59.97"
     assert one(".v * 100", '{"v":0.07}') == "7.00"
     assert one(".v + 0.01", '{"v":123456789012345678.91}') == "123456789012345678.92"
-    assert one("sum(.v) |> map(. / 2)", '{"v":1000000000000000001}', '{"v":1000000000000000002}') == "1000000000000000001.5"
+    assert (
+        one("sum(.v) |> map(. / 2)", '{"v":1000000000000000001}', '{"v":1000000000000000002}')
+        == "1000000000000000001.5"
+    )
     assert one("num(.p) * 2", '{"p":"0.10"}') == "0.20"  # prices shipped as strings
 
 
 def test_scale_is_preserved_and_equality_is_numeric() -> None:
     assert encode_record(run(".a + .b", '{"a":0.10,"b":0.20}')[0]) == "0.30"
-    assert run("[1.0 == 1, 0.10 == 0.1, 1.5 > 1.49]") == [] and run("[1.0 == 1, 0.10 == 0.1, 1.5 > 1.49]", "null") == [[True, True, True]]
+    assert run("[1.0 == 1, 0.10 == 0.1, 1.5 > 1.49]") == [] and run("[1.0 == 1, 0.10 == 0.1, 1.5 > 1.49]", "null") == [
+        [True, True, True]
+    ]
     out = run("count by .k", '{"k":1}', '{"k":1.0}', '{"k":1.00}', '{"k":2}')
     assert [g["value"] for g in out] == [3, 1]
     assert encode_record(out[0]["key"]) == "1"  # first-seen spelling is kept
@@ -273,8 +294,8 @@ def test_integer_only_builtins_reject_fractions() -> None:
     raises(lambda: run("int(.)", "1.5"), "expects an integer")
     assert run("int(.)", "2.0") == [2]
     raises(lambda: run(".[0.5]", "[1,2]"), "array index must be an integer")
-    raises(lambda: run("int(\"1.5\")", "null"), "num() accepts decimals")
-    assert run("num(\"-1.5e2\")", "null") == [-150]
+    raises(lambda: run('int("1.5")', "null"), "num() accepts decimals")
+    assert run('num("-1.5e2")', "null") == [-150]
 
 
 # ==========================================================================
@@ -450,13 +471,11 @@ def test_scan_by_emits_the_updated_group() -> None:
 def test_min_max_and_conditionals() -> None:
     assert run("min(.amount)", *EVENTS) == [10]
     assert run("max(.amount)", *EVENTS) == [5_000_000]
-    assert run("if .amount > 100 then \"big\" else \"small\"", *EVENTS) == ["big", "small", "big"]
+    assert run('if .amount > 100 then "big" else "small"', *EVENTS) == ["big", "small", "big"]
 
 
 def test_acc_can_be_followed_by_more_stages() -> None:
-    assert run("sum(.amount) |> map({total: ., even: . % 2 == 0})", *EVENTS) == [
-        {"total": 7_000_010, "even": True}
-    ]
+    assert run("sum(.amount) |> map({total: ., even: . % 2 == 0})", *EVENTS) == [{"total": 7_000_010, "even": True}]
 
 
 def test_empty_stream() -> None:
@@ -473,14 +492,14 @@ def test_blank_lines_are_skipped() -> None:
 
 def test_strict_typing() -> None:
     raises(lambda: run("filter(.amount)", *EVENTS), "filter() expects boolean")
-    raises(lambda: run(".amount > \"1\"", *EVENTS), "cannot order number and string")
+    raises(lambda: run('.amount > "1"', *EVENTS), "cannot order number and string")
     raises(lambda: run(".amount + .id", *EVENTS), "cannot add number and string")
     raises(lambda: run(".amount > .missing", *EVENTS), "cannot order number and null")
     assert run("[.id == 1, .id != 1]", *EVENTS[:1]) == [[False, True]]
 
 
 def test_and_or_short_circuit() -> None:
-    assert run("has(., \"items\") and length(.items) > 0", *EVENTS) == [True, False, False]
+    assert run('has(., "items") and length(.items) > 0', *EVENTS) == [True, False, False]
 
 
 def test_runtime_errors_report_the_input_line() -> None:
@@ -517,9 +536,7 @@ def test_parse_errors() -> None:
 
 def test_field_syntax() -> None:
     rec = {"map": 1, "weird key": 2, "a": {"b": [10, 20, 30]}}
-    assert run("[.map, .\"weird key\", .a.b[1], .a.b[-1], .a.b[9], .[\"a\"].b[0]]", rec) == [
-        [1, 2, 20, 30, None, 10]
-    ]
+    assert run('[.map, ."weird key", .a.b[1], .a.b[-1], .a.b[9], .["a"].b[0]]', rec) == [[1, 2, 20, 30, None, 10]]
     raises(lambda: run(".a.b.c", rec), "cannot index array with string")
 
 
@@ -527,7 +544,11 @@ def test_cli_exit_codes() -> None:
     def cli(*args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(ROOT / "jelq.py"), *args],
-            input=stdin, capture_output=True, text=True, timeout=30, check=False,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
         )
 
     ok = cli("sum(.v)", stdin='{"v":1}\n{"v":2}\n')
@@ -540,7 +561,11 @@ def test_cli_exit_codes() -> None:
 def _cli(*args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(ROOT / "jelq.py"), *args],
-        input=stdin, capture_output=True, text=True, timeout=30, check=False,
+        input=stdin,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
 
 
