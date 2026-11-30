@@ -125,6 +125,13 @@ Builtins (fixed arity; there are no user-defined functions):
 | `keys(x)` | object → array of keys, in input order |
 | `has(o, k)` | object, String → boolean |
 | `type(x)` | `"null" "boolean" "number" "string" "array" "object"` |
+| `test(s, re)` | String, regex (Python `re` syntax) → whether `re` matches anywhere in `s` |
+| `split(s, sep)` | String, non-empty literal separator → array of strings |
+| `join(a, sep)` | array of **strings**, String → String (numbers are not converted implicitly; use `str`) |
+| `startswith(s, p)`, `endswith(s, p)` | String, String → boolean |
+| `lower(s)`, `upper(s)` | String → String |
+| `fromdate(s)` | ISO 8601 `YYYY-MM-DD` or `YYYY-MM-DD[T ]HH:MM[:SS[.fff…]]` **with** `Z` or `±HH:MM` → exact seconds since 1970-01-01T00:00:00Z. Fractional seconds stay exact (nanoseconds and beyond). A date-time without a timezone is **E**, never a guess |
+| `todate(x)` | seconds → `YYYY-MM-DDTHH:MM:SS[.fff…]Z`, fraction kept exactly; years 0001–9999 |
 
 Half to even ("banker's rounding") is the one rounding mode. A tie rounds to the even
 digit: `round(2.345, 2) = 2.34` and `round(2.355, 2) = 2.36`.
@@ -206,6 +213,9 @@ is progressive. CLI exit codes: 0 ok, 1 runtime error, 2 parse or usage error.
 
 Binary floats · implicit rounding or rounding modes other than half-even · user
 functions, variables (except `$acc`), recursion, loops · sort, unique, distinct,
-slurp, or any operation that needs the whole stream · regex · string formatting ·
-date handling · array concatenation · exponentiation (it would allow unbounded output
-growth from tiny input).
+slurp, or any operation that needs the whole stream · string formatting · local time
+zones and calendars · array concatenation · exponentiation (it would allow unbounded
+output growth from tiny input).
+
+Regular expressions use Python's backtracking engine. A pathological pattern can be slow
+on adversarial input. The pattern comes from the program author, never from the data.

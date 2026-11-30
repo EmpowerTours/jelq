@@ -20,6 +20,8 @@ See SPEC.md for the grammar and semantics.
 
 from __future__ import annotations
 
+import calendar
+import datetime
 import decimal
 import json
 import re
@@ -529,7 +531,98 @@ _BUILTINS: dict[str, tuple[int, Callable[..., Value]]] = {
     "keys": (1, lambda v: list(_need(v, "object", "keys()"))),
     "has": (2, _b_has),
     "type": (1, typeof),
+    "test": (2, lambda s, pat: _regex(pat).search(_need(s, "string", "test()")) is not None),
+    "split": (2, lambda s, sep: _b_split(s, sep)),
+    "join": (2, lambda a, sep: _b_join(a, sep)),
+    "startswith": (2, lambda s, x: _need(s, "string", "startswith()").startswith(_need(x, "string", "startswith()"))),
+    "endswith": (2, lambda s, x: _need(s, "string", "endswith()").endswith(_need(x, "string", "endswith()"))),
+    "lower": (1, lambda s: _need(s, "string", "lower()").lower()),
+    "upper": (1, lambda s: _need(s, "string", "upper()").upper()),
+    "fromdate": (1, lambda s: _b_fromdate(s)),
+    "todate": (1, lambda x: _b_todate(x)),
 }
+
+
+# -- strings
+
+
+@lru_cache(maxsize=128)
+def _compile_regex(pattern: str) -> re.Pattern[str]:
+    try:
+        return re.compile(pattern)
+    except re.error as e:
+        raise JelqError(f"invalid regex {pattern!r}: {e}") from None
+
+
+def _regex(pat: Value) -> re.Pattern[str]:
+    return _compile_regex(_need(pat, "string", "test()"))
+
+
+def _b_split(s: Value, sep: Value) -> list[str]:
+    text, sep_text = _need(s, "string", "split()"), _need(sep, "string", "split()")
+    if not sep_text:
+        raise JelqError("split() separator must not be empty")
+    return text.split(sep_text)
+
+
+def _b_join(a: Value, sep: Value) -> str:
+    items, sep_text = _need(a, "array", "join()"), _need(sep, "string", "join()")
+    for x in items:
+        if typeof(x) != "string":
+            raise JelqError(f"join() expects an array of strings, found {typeof(x)} (convert with str())")
+    return sep_text.join(items)
+
+
+# -- dates. Exact: fractional seconds stay exact decimals. A time without a
+# timezone is ambiguous, so it is an error rather than a guess.
+
+_ISO_DATE = re.compile(
+    r"(?P<y>\d{4})-(?P<mo>\d{2})-(?P<d>\d{2})"
+    r"(?:[T ](?P<h>\d{2}):(?P<mi>\d{2})(?::(?P<s>\d{2})(?P<f>\.\d+)?)?"
+    r"(?P<tz>Z|z|[+-]\d{2}:\d{2}))?"
+)
+_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+def _b_fromdate(v: Value) -> Decimal:
+    """ISO 8601 date or date-time with timezone -> exact seconds since 1970-01-01T00:00:00Z."""
+    s = _need(v, "string", "fromdate()")
+    m = _ISO_DATE.fullmatch(s)
+    if not m:
+        hint = " (add a timezone such as Z)" if re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}.*", s) else ""
+        raise JelqError(f"fromdate() cannot parse {s[:40]!r}{hint}")
+    g = m.groupdict()
+    try:
+        dt = datetime.datetime(
+            int(g["y"]), int(g["mo"]), int(g["d"]), int(g["h"] or 0), int(g["mi"] or 0), int(g["s"] or 0)
+        )
+    except ValueError as e:
+        raise JelqError(f"fromdate() invalid date {s[:40]!r}: {e}") from None
+    seconds = calendar.timegm(dt.timetuple())
+    tz = g["tz"]
+    if tz and tz not in ("Z", "z"):
+        sign = 1 if tz[0] == "+" else -1
+        seconds -= sign * (int(tz[1:3]) * 3600 + int(tz[4:6]) * 60)
+    result = Decimal(seconds)
+    if g["f"]:
+        result = _C.add(result, Decimal("0" + g["f"]))
+    return _norm(result)
+
+
+def _b_todate(v: Value) -> str:
+    """Exact seconds since the epoch -> ISO 8601 UTC text, keeping any fraction exactly."""
+    x = _need(v, "number", "todate()")
+    whole = _floor_divmod(x, _ONE)[0]
+    frac = _C.subtract(x, whole)
+    try:
+        dt = _EPOCH + datetime.timedelta(seconds=int(whole))
+    except OverflowError:
+        raise JelqError(f"todate() out of range: {_short(x)}") from None
+    if not 1 <= dt.year <= 9999:
+        raise JelqError(f"todate() out of range: {_short(x)}")
+    frac_text = _fmt(frac)[1:] if frac else ""  # "0.250" -> ".250"
+    # Explicit fields: strftime("%Y") gives "286", not ISO "0286", for years < 1000 on glibc.
+    return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}{frac_text}Z"
 
 
 def _index(base: Value, key: Value) -> Value:

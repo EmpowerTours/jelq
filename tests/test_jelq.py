@@ -298,6 +298,67 @@ def test_integer_only_builtins_reject_fractions() -> None:
     assert run('num("-1.5e2")', "null") == [-150]
 
 
+# --------------------------------------------------------------------------
+# 1c. Strings and dates
+# --------------------------------------------------------------------------
+
+
+def test_string_functions() -> None:
+    rec = '{"msg":"Transfer 0xAB failed","csv":"a,b,,c"}'
+    assert run('test(.msg, "0x[0-9A-F]+")', rec) == [True]
+    assert run('test(.msg, "^ok")', rec) == [False]
+    assert run('split(.csv, ",")', rec) == [["a", "b", "", "c"]]
+    assert run('join(split(.csv, ","), "|")', rec) == ["a|b||c"]
+    assert run('[startswith(.msg, "Transfer"), endswith(.msg, "failed"), lower("AbC"), upper("ab")]', rec) == [
+        [True, True, "abc", "AB"]
+    ]
+    raises(lambda: run('test(.msg, "[")', rec), "invalid regex")
+    raises(lambda: run('split(.csv, "")', rec), "must not be empty")
+    raises(lambda: run('join([1, 2], ",")', rec), "array of strings")
+    raises(lambda: run("lower(1)", rec), "lower() expects string")
+
+
+def test_dates_match_datetime_oracle() -> None:
+    import datetime as dt
+
+    epoch = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+    rng = random.Random(1970)
+    for _ in range(300):
+        when = dt.datetime(
+            rng.randint(1, 9999),
+            rng.randint(1, 12),
+            rng.randint(1, 28),
+            rng.randint(0, 23),
+            rng.randint(0, 59),
+            rng.randint(0, 59),
+        )
+        off_min = rng.choice([0, 330, -480, 60, -30, 840])
+        tz = dt.timezone(dt.timedelta(minutes=off_min))
+        frac = rng.choice(["", ".5", ".123", ".000000001", ".999999999999"])
+        zone = (
+            "Z"
+            if off_min == 0 and rng.random() < 0.5
+            else f"{'+' if off_min >= 0 else '-'}{abs(off_min) // 60:02d}:{abs(off_min) % 60:02d}"
+        )
+        text = f"{when.year:04d}-" + when.strftime("%m-%dT%H:%M:%S") + frac + zone  # %Y is unpadded < 1000
+        whole = (when.replace(tzinfo=tz) - epoch) // dt.timedelta(seconds=1)
+        want = Fraction(whole) + (Fraction(frac) if frac else 0)
+        (got,) = run("fromdate(.)", json.dumps(text))
+        assert Fraction(str(got)) == want, text
+        if zone == "Z":
+            assert run("todate(fromdate(.))", json.dumps(text)) == [text]
+
+
+def test_dates_fail_closed() -> None:
+    raises(lambda: run('fromdate("2026-11-30T12:00:00")', "null"), "add a timezone")
+    raises(lambda: run('fromdate("2026-02-30")', "null"), "invalid date")
+    raises(lambda: run('fromdate("30/11/2026")', "null"), "cannot parse")
+    raises(lambda: run("todate(1e15)", "null"), "out of range")
+    assert run('fromdate("2026-11-30")', "null") == [1795996800]
+    assert run("todate(-1.5)", "null") == ["1969-12-31T23:59:58.5Z"]
+    assert run('todate(fromdate("0286-03-13T00:00:00Z"))', "null") == ["0286-03-13T00:00:00Z"]
+
+
 # ==========================================================================
 # 2. Streaming and progressive refinement
 # ==========================================================================
