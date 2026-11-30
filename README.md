@@ -35,6 +35,32 @@ jelq 'filter(test(lower(.msg), "payout failed")) |> map({at: fromdate(.ts), msg:
 yes '{"n":1}' | jelq 'scan $acc + .n with 0 |> take(3)'
 ```
 
+## Try it on Monad
+
+On-chain amounts arrive as hex strings (`"0x…"`) or as integers too large for a float.
+Jelq reads both exactly. These run as-is in bash or any POSIX shell against Monad mainnet (chain 143).
+Any Monad RPC works; `rpc2.monad.xyz` accepts log queries of up to ~19,000 blocks.
+
+Total WMON moved in the last 1,000 blocks, exact to the wei
+(use any ERC-20 address in place of WMON):
+
+```sh
+RPC=https://rpc2.monad.xyz
+WMON=0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A
+FROM=$(curl -s $RPC -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' | jelq 'hex(int(.result) - 1000)' | tr -d '"')
+curl -s $RPC -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"address":"'$WMON'","topics":["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"],"fromBlock":"'$FROM'","toBlock":"latest"}]}' | jelq 'expand(.result) |> sum(int(.data)) |> map(shift(., -18))'
+```
+
+The MON balance of any address, exact:
+
+```sh
+RPC=https://rpc2.monad.xyz
+curl -s $RPC -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0xYOUR_ADDRESS","latest"]}' | jelq 'shift(int(.result), -18)'
+```
+
+jq can't run either one: on the same RPC output it stops with
+`"0x0000…" cannot be parsed as a number`.
+
 Stages: `filter`, `map`, `expand`, `take`, `acc`, `scan` (plus `sum`, `count`, `min` and `max`,
 which are shorthand for `acc`). Each of them, with or without `by KEY` grouping where it
 applies, is defined in SPEC.md §4.
