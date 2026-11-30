@@ -156,7 +156,7 @@ def run_tool(tool: str, case: Case, path: Path) -> dict[str, Any]:
 def run_one(tool: str, case: Case, path: Path, prog: str, cmd: list[str] | None = None) -> dict[str, Any]:
     if cmd is None:
         cmd = [str(BIN / tool), "-c", *case.jq_args, prog, str(path)]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
     res: dict[str, Any] = {"program": prog, "exit": p.returncode, "stdout": short(p.stdout.strip())}
     if case.refuse:
         if p.returncode != 0:

@@ -96,7 +96,7 @@ def timed(cmd: list[str], out_path: Path) -> tuple[float, int]:
     """Wall seconds and peak RSS (KB) via GNU time."""
     with tempfile.NamedTemporaryFile("r", suffix=".time") as tf, out_path.open("w") as out:
         t = time.perf_counter()
-        p = subprocess.run(["/usr/bin/time", "-f", "%M", "-o", tf.name, *cmd], stdout=out, stderr=subprocess.PIPE, timeout=1800)
+        p = subprocess.run(["/usr/bin/time", "-f", "%M", "-o", tf.name, *cmd], stdout=out, stderr=subprocess.PIPE, timeout=1800, check=False)
         wall = time.perf_counter() - t
         if p.returncode != 0:
             raise RuntimeError(f"{cmd[0]} failed: {p.stderr.decode()[-300:]}")
@@ -157,7 +157,7 @@ def main() -> None:
                         ("gojq-0.12.20", []), ("jaq-3.2.0", [])]:
         latency[f"{tool} {' '.join(flags)}".strip()] = first_output_latency(tool, flags)
 
-    machine = subprocess.run(["sh", "-c", "grep -m1 'model name' /proc/cpuinfo | cut -d: -f2"], capture_output=True, text=True).stdout.strip()
+    machine = subprocess.run(["sh", "-c", "grep -m1 'model name' /proc/cpuinfo | cut -d: -f2"], capture_output=True, text=True, check=False).stdout.strip()
     out = HERE / "results"
     out.mkdir(exist_ok=True)
     (out / "perf.json").write_text(json.dumps({"n": n, "size_mb": size_mb, "machine": machine, "runs": runs,

@@ -24,17 +24,44 @@ import decimal
 import json
 import re
 import sys
+from collections.abc import Callable, Iterable, Iterator
 from decimal import Decimal
 from functools import lru_cache
-from typing import Any, Callable, Iterable, Iterator, NamedTuple
+from typing import Any, NamedTuple
 
 Value = Any  # None | bool | Decimal (finite, never negative zero) | str | list[Value] | dict[str, Value]
 Expr = Callable[[Value, Value], Value]  # (input, $acc) -> value
 Stage = Callable[[Iterator[Value]], Iterator[Value]]
 
 
+__version__ = "0.2.0"
+
+
 class JelqError(Exception):
-    """Any Jelq parse or runtime error. Errors are fatal; nothing is skipped."""
+    """Any Jelq parse or runtime error. Errors are fatal; nothing is skipped.
+
+    Parse errors carry the program text and the offset of the offending token,
+    so the CLI can point at it.
+    """
+
+    def __init__(self, msg: str, src: str | None = None, pos: int | None = None) -> None:
+        super().__init__(msg)
+        self.src, self.pos = src, pos
+
+    def pointer(self) -> str:
+        """The offending program line with a caret under the error, or ''."""
+        if self.src is None or self.pos is None:
+            return ""
+        start = self.src.rfind("\n", 0, self.pos) + 1
+        end = self.src.find("\n", self.pos)
+        line = self.src[start : end if end != -1 else len(self.src)]
+        return f"  {line}\n  {' ' * (self.pos - start)}^"
+
+
+def _where(src: str, pos: int) -> str:
+    if "\n" not in src:
+        return f"column {pos + 1}"
+    return f"line {src.count(chr(10), 0, pos) + 1}, column {pos - src.rfind(chr(10), 0, pos)}"
 
 
 # --------------------------------------------------------------------------
@@ -270,7 +297,7 @@ _TOKEN = re.compile(
     |(?P<ident>[A-Za-z_][A-Za-z0-9_]*)
     |(?P<op>\|>|\?\?|==|!=|<=|>=|//|[-+*/%<>.,:()\[\]{}])
     """,
-    re.X,
+    re.VERBOSE,
 )
 _NUM_LITERAL = re.compile(r"(0|[1-9][0-9]*(_[0-9]+)*)(\.[0-9]+(_[0-9]+)*)?([eE][+-]?[0-9]+)?")
 
@@ -281,12 +308,12 @@ def tokenize(src: str) -> list[Tok]:
     while i < len(src):
         m = _TOKEN.match(src, i)
         if not m:
-            raise JelqError(f"parse error at column {i + 1}: unexpected {src[i]!r}")
+            raise JelqError(f"parse error at {_where(src, i)}: unexpected {src[i]!r}", src, i)
         kind = m.lastgroup
         assert kind is not None
         if kind != "ws":
             if kind == "num" and not _NUM_LITERAL.fullmatch(m.group()):
-                raise JelqError(f"parse error at column {i + 1}: bad number literal {m.group()!r}")
+                raise JelqError(f"parse error at {_where(src, i)}: bad number literal {m.group()!r}", src, i)
             toks.append(Tok(kind, m.group(), i))
         i = m.end()
     toks.append(Tok("eof", "", len(src)))
@@ -530,6 +557,7 @@ _HARD_KEYWORDS = {"with", "by", "if", "then", "else", "and", "or", "not", "true"
 
 class Parser:
     def __init__(self, src: str) -> None:
+        self.src = src
         self.toks = tokenize(src)
         self.i = 0
         self.acc_scope = False  # True only while parsing an acc/scan step
@@ -560,7 +588,7 @@ class Parser:
     def fail(self, msg: str, tok: Tok | None = None) -> None:
         t = tok or self.peek()
         found = "end of program" if t.kind == "eof" else repr(t.text)
-        raise JelqError(f"parse error at column {t.pos + 1}: {msg}, found {found}")
+        raise JelqError(f"parse error at {_where(self.src, t.pos)}: {msg}, found {found}", self.src, t.pos)
 
     # -- program
     def program(self) -> Stage:
@@ -961,15 +989,84 @@ def run_lines(src: str, lines: Iterable[str]) -> Iterator[Value]:
     return guarded()
 
 
+USAGE = f"""usage: jelq [options] PROGRAM [FILE ...]
+       jelq [options] -f PROGRAM_FILE [FILE ...]
+
+Reads NDJSON (one JSON value per line) from FILEs or stdin and writes NDJSON.
+Numbers are exact decimals; nothing is ever rounded unless the program says so.
+
+options:
+  -f FILE      read the program from FILE (may span lines; # starts a comment)
+  --version    print the version and exit
+  -h, --help   print this help and exit
+  --           end of options (programs starting with '-', like -.a, also work without it)
+
+stages (joined with |>):
+  filter(e)  map(e)  expand(e)  take(n)  e           (a bare expression is map(e))
+  acc STEP with INIT [by KEY]    scan STEP with INIT [by KEY]    ($acc in STEP)
+  sum(e)  count  min(e)  max(e)  [by KEY]
+
+builtins:
+  {"  ".join(f"{n}()" for n in ("int", "num", "str", "hex", "abs", "round", "div", "length", "keys", "has", "type"))}
+  {"  ".join(f"{n}()" for n in ("test", "split", "join", "startswith", "endswith", "lower", "upper", "fromdate", "todate"))}
+
+numbers: 0.1 + 0.2 = 0.3 exactly. a / b is exact or an error (1/3 has no exact
+  decimal); round(x, n) and div(a, b, n) round half to even, only when called.
+
+exit status: 0 ok, 1 runtime error (input line is reported), 2 usage or parse error
+spec: SPEC.md   version: {__version__}"""
+
+
+def _parse_args(argv: list[str]) -> tuple[str, list[str]] | int:
+    """(program, files), or an exit code. Unknown '-x' words are programs, not flags."""
+    args = argv[1:]
+    src: str | None = None
+    while args:
+        a = args[0]
+        if a in ("-h", "--help"):
+            print(USAGE)
+            return 0
+        if a == "--version":
+            print(f"jelq {__version__}")
+            return 0
+        if a == "-f":
+            if len(args) < 2:
+                print("jelq: -f needs a file name", file=sys.stderr)
+                return 2
+            try:
+                with open(args[1], encoding="utf-8") as f:
+                    src = f.read()
+            except OSError as e:
+                print(f"jelq: cannot read program file: {e}", file=sys.stderr)
+                return 2
+            args = args[2:]
+            continue
+        if a == "--":
+            args = args[1:]
+            break
+        if re.fullmatch(r"--[A-Za-z][-A-Za-z]*", a):
+            print(f"jelq: unknown option {a} (see jelq --help)", file=sys.stderr)
+            return 2
+        break
+    if src is None:
+        if not args:
+            print(USAGE.split("\n\n")[0], file=sys.stderr)
+            return 2
+        src, args = args[0], args[1:]
+    return src, args
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) < 2 or argv[1] in ("-h", "--help"):
-        print("usage: jelq PROGRAM [FILE ...]   (NDJSON in, NDJSON out)", file=sys.stderr)
-        return 2
-    src, paths = argv[1], argv[2:]
+    parsed = _parse_args(argv)
+    if isinstance(parsed, int):
+        return parsed
+    src, paths = parsed
     try:
         compile_program(src)
     except JelqError as e:
         print(f"jelq: {e}", file=sys.stderr)
+        if e.pointer():
+            print(e.pointer(), file=sys.stderr)
         return 2
 
     def lines() -> Iterator[str]:
@@ -987,10 +1084,19 @@ def main(argv: list[str]) -> int:
     except JelqError as e:
         print(f"jelq: {e}", file=sys.stderr)
         return 1
-    except BrokenPipeError:
-        sys.stderr.close()  # downstream closed (e.g. `| head`); not an error
+    except OSError as e:
+        if isinstance(e, BrokenPipeError):
+            sys.stderr.close()  # downstream closed (e.g. `| head`); not an error
+            return 0
+        print(f"jelq: {e}", file=sys.stderr)  # e.g. an input file that does not exist
+        return 1
     return 0
 
 
-if __name__ == "__main__":
+def cli() -> None:
+    """Console-script entry point (`jelq` after pip install)."""
     sys.exit(main(sys.argv))
+
+
+if __name__ == "__main__":
+    cli()

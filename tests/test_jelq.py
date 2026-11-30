@@ -7,22 +7,22 @@ from __future__ import annotations
 
 import gc
 import json
-import os
 import subprocess
 import sys
 import tracemalloc
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from decimal import Decimal  # noqa: E402
-import random  # noqa: E402
-from fractions import Fraction  # noqa: E402
-import time  # noqa: E402
+import random
+import time
+from decimal import Decimal
+from fractions import Fraction
 
-from jelq import JelqError, compile_program, encode_record, run_lines, run_values  # noqa: E402
+from jelq import JelqError, compile_program, encode_record, run_lines, run_values
 
 
 def run(src: str, *records: Any) -> list[Any]:
@@ -83,7 +83,7 @@ def test_decimal_input_is_exact_as_written() -> None:
     cases = {'{"a":1.5}': "1.5", '{"a":1e3}': "1000", '{"a":1.0}': "1.0", '{"a":0.10}': "0.10",
              '{"a":1e+21}': "1000000000000000000000", '{"a":-0.00}': "0.00", '{"a":2.5E-3}': "0.0025"}
     for text, want in cases.items():
-        assert encode_record(list(run_lines(".a", [text]))[0]) == want, text
+        assert encode_record(next(iter(run_lines(".a", [text])))) == want, text
     for text in ('{"a":NaN}', '{"a":-Infinity}'):
         raises(lambda t=text: run(".", t), "NaN/Infinity")
 
@@ -95,7 +95,7 @@ def test_exponent_notation_guard() -> None:
     (v,) = run(". + 1", "1e100")
     assert encode_record(v) == "1" + "0" * 99 + "1"
     long_plain = "1" + "0" * 20_000  # plainly written: no limit
-    assert encode_record(list(run_lines(".", [long_plain]))[0]) == long_plain
+    assert encode_record(next(iter(run_lines(".", [long_plain])))) == long_plain
 
 
 def test_division_never_rounds_silently() -> None:
@@ -119,7 +119,7 @@ def test_no_digit_cap() -> None:
     # CPython's int refuses >4300-digit conversions by default. Jelq has no cap.
     n = "9" * 5000
     assert list(run_lines(".", [n])) == [Decimal(n)]
-    assert encode_record(list(run_lines(". + 1", [n]))[0]) == "1" + "0" * 5000
+    assert encode_record(next(iter(run_lines(". + 1", [n])))) == "1" + "0" * 5000
 
 
 def test_million_digit_integers_are_exact_and_linear_time() -> None:
@@ -144,7 +144,7 @@ def _py_str(n: int) -> str:
 def test_hex_conversion_matches_python_beyond_the_cap() -> None:
     rng = random.Random(7)
     for digits in (1, 64, 511, 512, 513, 2000, 9000):
-        h = "%x" % rng.getrandbits(4 * digits) or "0"
+        h = f"{rng.getrandbits(4 * digits):x}"
         (n,) = run("int(.h)", {"h": "0x" + h})
         assert str(n) == _py_str(int(h, 16))  # oracle: CPython int (cap lifted for the check)
         assert run("hex(int(.h))", {"h": "0x" + h}) == ["0x" + (h.lstrip("0") or "0")]
@@ -214,12 +214,12 @@ def test_decimal_operators_match_fraction_oracle() -> None:
             (q,) = run(".a / .b", f'{{"a":{a},"b":{b}}}')
             assert Fraction(str(q)) == A / B, (a, b)
         else:
-            raises(lambda: run(".a / .b", f'{{"a":{a},"b":{b}}}'), "no exact decimal result")
+            raises(lambda a=a, b=b: run(".a / .b", f'{{"a":{a},"b":{b}}}'), "no exact decimal result")
 
 
 def test_money_examples_that_floats_get_wrong() -> None:
     def one(prog: str, *recs: str) -> str:
-        return encode_record(list(run_lines(prog, list(recs)))[0])
+        return encode_record(next(iter(run_lines(prog, list(recs)))))
 
     assert one("sum(.v)", '{"v":0.1}', '{"v":0.2}') == "0.3"
     assert one("sum(.v)", *['{"v":0.1}'] * 10) == "1.0"
@@ -527,7 +527,7 @@ def test_cli_exit_codes() -> None:
     def cli(*args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(ROOT / "jelq.py"), *args],
-            input=stdin, capture_output=True, text=True, timeout=30,
+            input=stdin, capture_output=True, text=True, timeout=30, check=False,
         )
 
     ok = cli("sum(.v)", stdin='{"v":1}\n{"v":2}\n')
@@ -535,6 +535,47 @@ def test_cli_exit_codes() -> None:
     assert cli("map(").returncode == 2
     bad = cli(".", stdin='{"v":NaN}\n')
     assert bad.returncode == 1 and "NaN" in bad.stderr
+
+
+def _cli(*args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(ROOT / "jelq.py"), *args],
+        input=stdin, capture_output=True, text=True, timeout=30, check=False,
+    )
+
+
+def test_cli_options() -> None:
+    import re
+
+    import jelq
+
+    # tomllib is 3.11+; the package supports 3.10, so read the version with a regex.
+    version = re.search(r'^version = "([^"]+)"', (ROOT / "pyproject.toml").read_text(), re.MULTILINE).group(1)
+    assert jelq.__version__ == version
+    assert _cli("--version").stdout.strip() == f"jelq {version}"
+    assert "usage: jelq" in _cli("--help").stdout and _cli("--help").returncode == 0
+    # A program starting with '-' is a program, not a flag (jaq's CLI rejects this).
+    assert _cli("-.a", stdin='{"a":2.5}\n').stdout == "-2.5\n"
+    assert _cli("--", "-1", stdin="null\n").stdout == "-1\n"
+    bad = _cli("--bogus")
+    assert bad.returncode == 2 and "unknown option --bogus" in bad.stderr
+    missing = _cli(".", "/nonexistent/file.ndjson")
+    assert missing.returncode == 1 and "No such file" in missing.stderr
+
+
+def test_cli_program_file_and_caret() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        prog = Path(d) / "p.jelq"
+        prog.write_text("# total per account\nsum(.v)\n  by .k\n")
+        out = _cli("-f", str(prog), stdin='{"k":"a","v":0.1}\n{"k":"a","v":0.2}\n')
+        assert out.stdout == '{"key":"a","value":0.3}\n', out.stderr
+        prog.write_text("filter(.a > 1)\n|> map(.a +)\n")
+        err = _cli("-f", str(prog))
+        assert err.returncode == 2
+        assert "line 2, column 12" in err.stderr
+        assert "  |> map(.a +)\n             ^" in err.stderr
 
 
 if __name__ == "__main__":
