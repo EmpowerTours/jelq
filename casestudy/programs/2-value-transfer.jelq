@@ -1,0 +1,14 @@
+# Value moved by rounding on each deposit, in the asset's base unit (wei-like):
+#   (value of shares minted) - (assets paid) = (shares * D - assets * N) / N
+# Positive: the depositor gained at the vault's expense. Negative: the depositor lost.
+# Rate vaults have N = 10^18, so the result is an exact decimal. Supply-based vaults
+# have an arbitrary N; there the result has no exact decimal form and is rounded,
+# explicitly, to 18 decimal places of a base unit ("exact": false).
+filter(.shares - (.assets * .N) // .D == 0 or .shares - (.assets * .N) // .D == 1)
+|> map({
+     vault: .vault_symbol,
+     tx: .tx,
+     depositor_gain_base_units: if .formula == "rate" then (.shares * .D - .assets * .N) / .N
+                                else div(.shares * .D - .assets * .N, .N, 18),
+     exact: .formula == "rate"
+   })

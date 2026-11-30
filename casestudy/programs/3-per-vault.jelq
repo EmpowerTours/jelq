@@ -1,0 +1,14 @@
+# Per vault: deposits analysed, total and extreme value moved by rounding,
+# in base units and in whole tokens (shift by the asset's decimals).
+filter(.shares - (.assets * .N) // .D == 0 or .shares - (.assets * .N) // .D == 1)
+|> map({vault: .vault_symbol, dec: .asset_decimals,
+        g: if .formula == "rate" then (.shares * .D - .assets * .N) / .N
+           else div(.shares * .D - .assets * .N, .N, 18)})
+|> acc {n: ($acc.n ?? 0) + 1, total: ($acc.total ?? 0) + .g,
+        min: if $acc.min == null or .g < $acc.min then .g else $acc.min,
+        max: if $acc.max == null or .g > $acc.max then .g else $acc.max, dec: .dec}
+   with {} by .vault
+|> map({vault: .key, deposits: .value.n,
+        depositors_net_gain_base_units: .value.total,
+        range_per_deposit: [.value.min, .value.max],
+        depositors_net_gain_tokens: shift(.value.total, -.value.dec)})

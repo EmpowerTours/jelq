@@ -1,0 +1,9 @@
+# Recompute every deposit's shares from the vault's pricing state at the previous
+# block and classify how the contract actually rounded.
+#   exact shares = assets * N / D        (N, D read from the chain; see build_dataset.py)
+count by {
+  vault: .vault_symbol,
+  minted: if .shares == (.assets * .N) // .D then "rounded down (ERC-4626 recommendation)"
+          else if .shares == (.assets * .N) // .D + 1 then "rounded up (favors depositor)"
+          else "neither (state moved within the block)"
+}
