@@ -1,0 +1,680 @@
+/// Programs: text to tokens to a tree. Errors say what jelq.py says, and where.
+namespace jelq
+
+@derive(Copy, std.Eq)
+pub enum TokKind {
+    Num
+    Str
+    Var
+    Ident
+    Op
+    Eof
+}
+
+@derive(Copy)
+pub struct Tok {
+    kind: TokKind
+    from: u64
+    to: u64
+}
+
+@derive(Copy, std.Eq)
+pub enum Bop {
+    Add
+    Sub
+    Mul
+    Div
+    FloorDiv
+    Mod
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+@derive(Copy, std.Eq)
+pub enum Fun {
+    Int
+    Num
+    Round
+    Shift
+    Div
+    Str
+    Hex
+    Abs
+    Length
+    Keys
+    Has
+    Type
+    Test
+    Split
+    Join
+    StartsWith
+    EndsWith
+    Lower
+    Upper
+    FromDate
+    ToDate
+}
+
+@derive(Copy)
+pub enum Ex {
+    Const { v: Val }
+    Dot
+    Acc
+    Index { base: u64, key: u64 }
+    /// x.name: an index by a constant string.
+    Field { base: u64, key: Val }
+    Coalesce { a: u64, b: u64 }
+    Or { a: u64, b: u64 }
+    And { a: u64, b: u64 }
+    Not { a: u64 }
+    Neg { a: u64 }
+    Bin { op: Bop, a: u64, b: u64 }
+    If { c: u64, yes: u64, no: u64 }
+    Arr { from: u64, count: u64 }
+    /// Keys and values by turns.
+    Obj { from: u64, count: u64 }
+    Call { f: Fun, from: u64 }
+    Test { a: u64, rx: u64 }
+}
+
+@derive(Copy)
+pub enum Fold {
+    Step { e: u64 }
+    Sum { e: u64 }
+    Count
+    Min { e: u64 }
+    Max { e: u64 }
+}
+
+@derive(Copy)
+pub enum Stage {
+    Filter { e: u64 }
+    Map { e: u64 }
+    Expand { e: u64 }
+    Take { n: u64 }
+    Fold { step: Fold, init: u64, key: u64, by: bool, each: bool }
+}
+
+pub struct Program {
+    pub ex: Vec<Ex>
+    /// How high the tree under each expression is.
+    pub height: Vec<u64>
+    pub kids: Vec<u64>
+    pub rx: Vec<Regex>
+    pub stages: Vec<Stage>
+}
+
+/// What is wrong with a program, and the byte it is at if that is known.
+pub struct ParseError {
+    pub msg: str
+    pub at: Option<u64>
+}
+
+/// Parentheses and the like may be nested this deep.
+const MAX_NESTING: u64 = 64
+
+/// 1 + 1 + 1 + ... makes a tall tree too. (jelq.py gives up a little short of 1,000.)
+const MAX_HEIGHT: u64 = 3_000
+
+const MAX_STAGES: u64 = 3_000
+
+struct Parser {
+    src: std.bytes.Bytes
+    toks: Vec<Tok>
+    i: u64
+    depth: u64
+    acc_scope: bool
+    out: Program
+}
+
+pub fn place(src: [u8], at: u64) -> str {
+    let col = char_count(src[0..at]) + 1
+    if std.bytes.find_byte(src, 0, src.len(), '\n') >= src.len() { return "column $col" }
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..at {
+        if src[i] == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    "line $line, column ${char_count(src[start..at]) + 1}"
+}
+
+/// The program line with a caret under the error.
+pub fn pointer(src: [u8], at: u64) -> str {
+    let start = at
+    while start > 0 && src[start - 1] != '\n' { start -= 1 }
+    let end = std.bytes.find_byte(src, at, src.len(), '\n')
+    let pad = std.bytes.Bytes.new()
+    for _i in 0..char_count(src[start..at]) { pad.push_byte(' ') }
+    "  ${printable(src[start..end])}\n  ${pad.to_str() ?? ""}^"
+}
+
+priv fn is_name_start(c: u8) -> bool { c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+priv fn is_name(c: u8) -> bool { is_name_start(c) || is_digit(c) }
+
+/// A run of digits and underscores.
+priv fn digits_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (is_digit(s[i]) || s[i] == '_') { i += 1 }
+    i
+}
+
+/// [0-9]+(_[0-9]+)*
+priv fn grouped_digits(s: [u8]) -> bool {
+    if s.len() == 0 || s[0] == '_' || s[s.len() - 1] == '_' { return false }
+    for i in 1..s.len() { if s[i] == '_' && s[i - 1] == '_' { return false } }
+    true
+}
+
+priv fn tokenize(s: [u8]) -> Vec<Tok> fails { ParseError } {
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s[i]
+        let ch = char_at(s, i)
+        if is_space(ch.c) {
+            i += ch.len
+            continue
+        }
+        if c == '#' {
+            i = std.bytes.find_byte(s, i, n, '\n')
+            continue
+        }
+        let from = i
+        if is_digit(c) {
+            let whole = digits_end(s, i)
+            i = whole
+            let good = grouped_digits(s[from..whole]) && (s[from] != '0' || whole == from + 1)
+            if i + 1 < n && s[i] == '.' && is_digit(s[i + 1]) {
+                let end = digits_end(s, i + 1)
+                if !grouped_digits(s[i + 1..end]) { good = false }
+                i = end
+            }
+            if i < n && (s[i] == 'e' || s[i] == 'E') {
+                let k = i + 1
+                if k < n && (s[k] == '+' || s[k] == '-') { k += 1 }
+                if k < n && is_digit(s[k]) {
+                    while k < n && is_digit(s[k]) { k += 1 }
+                    i = k
+                }
+            }
+            if !good { fail ParseError { msg: "parse error at ${place(s, from)}: bad number literal ${repr(s[from..i])}", at: .Some(from) } }
+            out.push(Tok { kind: .Num, from, to: i })
+            continue
+        }
+        if c == '"' {
+            let k = i + 1
+            while k < n && s[k] != '"' && s[k] != '\n' {
+                if s[k] == '\\' {
+                    k += 1
+                    if k >= n || s[k] == '\n' {
+                        k = n
+                        break
+                    }
+                }
+                k += char_at(s, k).len
+            }
+            if k < n && s[k] == '"' {
+                i = k + 1
+                out.push(Tok { kind: .Str, from, to: i })
+                continue
+            }
+        } else if c == '$' && i + 1 < n && is_name_start(s[i + 1]) {
+            i += 1
+            while i < n && is_name(s[i]) { i += 1 }
+            out.push(Tok { kind: .Var, from, to: i })
+            continue
+        } else if is_name_start(c) {
+            while i < n && is_name(s[i]) { i += 1 }
+            out.push(Tok { kind: .Ident, from, to: i })
+            continue
+        } else {
+            let d: u8 = if i + 1 < n { s[i + 1] } else { 0 }
+            let two = c == '|' && d == '>' || c == '?' && d == '?' || c == '/' && d == '/' || d == '=' && (c == '=' || c == '!' || c == '<' || c == '>')
+            let one = match c {
+                '-' | '+' | '*' | '/' | '%' | '<' | '>' | '.' | ',' | ':' | '(' | ')' | '[' | ']' | '{' | '}' => true
+                _ => false
+            }
+            if two || one {
+                i += if two { 2 } else { 1 }
+                out.push(Tok { kind: .Op, from, to: i })
+                continue
+            }
+        }
+        fail ParseError { msg: "parse error at ${place(s, from)}: unexpected ${repr(s[from..from + ch.len])}", at: .Some(from) }
+    }
+    out.push(Tok { kind: .Eof, from: n, to: n })
+    out
+}
+
+priv fn Parser.peek(p: Parser, k: u64) -> Tok { p.toks[std.num.min(p.i + k, p.toks.len() - 1)] }
+
+priv fn Parser.next(mut p: Parser) -> Tok {
+    let t = p.peek(0)
+    p.i += 1
+    t
+}
+
+priv fn Parser.text(p: Parser, t: Tok) -> [u8] { p.src.view_range(t.from, t.to) }
+
+priv fn Parser.is_at(p: Parser, what: str, k: u64) -> bool {
+    let t = p.peek(k)
+    (t.kind is .Op || t.kind is .Ident) && std.bytes.eq(p.text(t), what)
+}
+
+priv fn Parser.accept(mut p: Parser, what: str) -> bool {
+    if !p.is_at(what, 0) { return false }
+    p.i += 1
+    true
+}
+
+priv fn Parser.wrong(p: Parser, msg: str, t: Tok) -> ParseError {
+    let found = if t.kind is .Eof { "end of program" } else { repr(p.text(t)) }
+    ParseError { msg: "parse error at ${place(p.src, t.from)}: $msg, found $found", at: .Some(t.from) }
+}
+
+priv fn Parser.expect(mut p: Parser, what: str) fails { ParseError } {
+    if !p.accept(what) { fail p.wrong("expected '$what'", p.peek(0)) }
+}
+
+priv fn Parser.add(mut p: Parser, e: Ex, height: u64) -> u64 fails { ParseError } {
+    if height > MAX_HEIGHT { fail ParseError { msg: "program nested too deeply", at: .None } }
+    p.out.ex.push(e)
+    p.out.height.push(height)
+    p.out.ex.len() - 1
+}
+
+priv fn Parser.above(p: Parser, a: u64, b: u64) -> u64 { std.num.max(p.out.height[a], p.out.height[b]) + 1 }
+
+priv fn Parser.nest(mut p: Parser) fails { ParseError } {
+    p.depth += 1
+    if p.depth > MAX_NESTING { fail p.wrong("program nested too deeply (limit 64 levels)", p.peek(0)) }
+}
+
+priv fn Parser.program(mut p: Parser, mut h: Heap) fails { ParseError } {
+    while true {
+        if p.out.stages.len() >= MAX_STAGES { fail ParseError { msg: "program nested too deeply", at: .None } }
+        let s = p.stage(mut h)?
+        p.out.stages.push(s)
+        if !p.accept("|>") { break }
+    }
+    if !(p.peek(0).kind is .Eof) { fail p.wrong("expected '|>' or end of program", p.peek(0)) }
+}
+
+priv fn Parser.in_brackets(mut p: Parser, mut h: Heap) -> u64 fails { ParseError } {
+    p.i += 1
+    p.expect("(")?
+    let e = p.expr(mut h)?
+    p.expect(")")?
+    e
+}
+
+priv fn Parser.stage(mut p: Parser, mut h: Heap) -> Stage fails { ParseError } {
+    let call = p.is_at("(", 1)
+    if p.peek(0).kind is .Ident {
+        if call && p.is_at("filter", 0) { return Stage.Filter { e: p.in_brackets(mut h)? } }
+        if call && p.is_at("map", 0) { return Stage.Map { e: p.in_brackets(mut h)? } }
+        if call && p.is_at("expand", 0) { return Stage.Expand { e: p.in_brackets(mut h)? } }
+        if call && p.is_at("take", 0) {
+            p.i += 1
+            p.expect("(")?
+            let t = p.next()
+            let n: Option<u64> = .None
+            if t.kind is .Num {
+                let v = p.number(mut h, t, true)?
+                if h.is_integral(v) && h.adjusted(v) <= MAX_EXPONENT {
+                    // A count too big for 64 bits is never reached.
+                    let whole = h.as_i64(v)
+                    n = .Some(if whole is .Some(x) { x.to_u64() } else { std.u64.MAX })
+                }
+            }
+            if n is .Some(x) {
+                p.expect(")")?
+                return Stage.Take { n: x }
+            }
+            fail p.wrong("take() expects a non-negative integer literal", t)
+        }
+        let each = p.is_at("scan", 0)
+        if each || p.is_at("acc", 0) {
+            p.i += 1
+            p.acc_scope = true
+            let step = p.expr(mut h)?
+            p.acc_scope = false
+            p.expect("with")?
+            let init = p.expr(mut h)?
+            return p.fold(mut h, Fold.Step { e: step }, init, each)?
+        }
+        if call && (p.is_at("sum", 0) || p.is_at("min", 0) || p.is_at("max", 0)) {
+            let sum = p.is_at("sum", 0)
+            let min = p.is_at("min", 0)
+            let e = p.in_brackets(mut h)?
+            let init = p.add(Ex.Const { v: if sum { ZERO } else { NULL } }, 1)?
+            let step: Fold = if sum { Fold.Sum { e } } else if min { Fold.Min { e } } else { Fold.Max { e } }
+            return p.fold(mut h, step, init, false)?
+        }
+        if p.is_at("count", 0) {
+            p.i += 1
+            let init = p.add(Ex.Const { v: ZERO }, 1)?
+            return p.fold(mut h, Fold.Count, init, false)?
+        }
+    }
+    Stage.Map { e: p.expr(mut h)? }
+}
+
+priv fn Parser.fold(mut p: Parser, mut h: Heap, step: Fold, init: u64, each: bool) -> Stage fails { ParseError } {
+    if p.accept("by") { return Stage.Fold { step, init, key: p.expr(mut h)?, by: true, each } }
+    Stage.Fold { step, init, key: 0, by: false, each }
+}
+
+priv fn Parser.expr(mut p: Parser, mut h: Heap) -> u64 fails { ParseError } {
+    p.nest()?
+    let a = p.either(mut h)?
+    while p.accept("??") {
+        let b = p.either(mut h)?
+        a = p.add(Ex.Coalesce { a, b }, p.above(a, b))?
+    }
+    p.depth -= 1
+    a
+}
+
+priv fn Parser.either(mut p: Parser, mut h: Heap) -> u64 fails { ParseError } {
+    let a = p.both(mut h)?
+    while p.accept("or") {
+        let b = p.both(mut h)?
+        a = p.add(Ex.Or { a, b }, p.above(a, b))?
+    }
+    a
+}
+
+priv fn Parser.both(mut p: Parser, mut h: Heap) -> u64 fails { ParseError } {
+    let a = p.negation(mut h)?
+    while p.accept("and") {
+        let b = p.negation(mut h)?
+        a = p.add(Ex.And { a, b }, p.above(a, b))?
+    }
+    a
+}
+
+priv fn Parser.negation(mut p: Parser, mut h: Heap) -> u64 fails { ParseError } {
+    if p.accept("not") {
+        p.nest()?
+        let a = p.negation(mut h)?
+        p.depth -= 1
+        return p.add(Ex.Not { a }, p.out.height[a] + 1)?
+    }
+    p.compare(mut h)?
+}
+
+priv fn Parser.comparison(p: Parser) -> Option<Bop> {
+    let t = p.peek(0)
+    if !(t.kind is .Op) { return .None }
+    let s = p.text(t)
+    let eq = s.len() == 2 && s[1] == '='
+    if s.len() > 1 && !eq { return .None }
+    match s[0] {
+        '=' => .Some(Bop.Eq)
+        '!' => .Some(Bop.Ne)
+        '<' => .Some(if eq { Bop.Le } else { Bop.Lt })
+        '>' => .Some(if eq { Bop.Ge } else { Bop.Gt })
+        _ => .None
+    }
+}
+
+priv fn Parser.compare(mut p: Parser, mut h: Heap) -> u64 fails { ParseError } {
+    let a = p.additive(mut h)?
+    if p.comparison() is .Some(op) {
+        p.i += 1
+        let b = p.additive(mut h)?
+        if p.comparison().is_some() { fail p.wrong("comparisons do not chain; use 'and'", p.peek(0)) }
+        return p.add(Ex.Bin { op, a, b }, p.above(a, b))?
+    }
+    a
+}
+
+priv fn Parser.additive(mut p: Parser, mut h: Heap) -> u64 fails { ParseError } {
+    let a = p.multiplicative(mut h)?
+    while true {
+        let op: Bop = if p.accept("+") { Bop.Add } else if p.accept("-") { Bop.Sub } else { break }
+        let b = p.multiplicative(mut h)?
+        a = p.add(Ex.Bin { op, a, b }, p.above(a, b))?
+    }
+    a
+}
+
+priv fn Parser.multiplicative(mut p: Parser, mut h: Heap) -> u64 fails { ParseError } {
+    let a = p.unary(mut h)?
+    while true {
+        let op: Bop = if p.accept("*") { Bop.Mul } else if p.accept("/") { Bop.Div } else if p.accept("//") { Bop.FloorDiv } else if p.accept("%") { Bop.Mod } else { break }
+        let b = p.unary(mut h)?
+        a = p.add(Ex.Bin { op, a, b }, p.above(a, b))?
+    }
+    a
+}
+
+priv fn Parser.unary(mut p: Parser, mut h: Heap) -> u64 fails { ParseError } {
+    if p.accept("-") {
+        p.nest()?
+        let a = p.unary(mut h)?
+        p.depth -= 1
+        return p.add(Ex.Neg { a }, p.out.height[a] + 1)?
+    }
+    let base = p.primary(mut h)?
+    while true {
+        if p.is_at(".", 0) && p.field_follows() {
+            let key = p.field_name(mut h)?
+            base = p.add(Ex.Field { base, key }, p.out.height[base] + 1)?
+        } else if p.accept("[") {
+            let key = p.expr(mut h)?
+            p.expect("]")?
+            base = p.add(Ex.Index { base, key }, p.above(base, key))?
+        } else {
+            return base
+        }
+    }
+    base
+}
+
+/// "." straight before a name or a string.
+priv fn Parser.field_follows(p: Parser) -> bool {
+    let t = p.peek(1)
+    (t.kind is .Ident || t.kind is .Str) && t.from == p.peek(0).from + 1
+}
+
+priv fn Parser.field_name(mut p: Parser, mut h: Heap) -> Val fails { ParseError } {
+    p.i += 1
+    let t = p.next()
+    if t.kind is .Str { return p.string_literal(mut h, t)? }
+    h.add_text(p.text(t))
+}
+
+priv fn Parser.string_literal(mut p: Parser, mut h: Heap, t: Tok) -> Val fails { ParseError } {
+    let s: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.push_bytes(p.text(t))
+    // The same text goes on the heap first, so that a plain string can stay where it is.
+    let whole = h.add_text(s)
+    h.decode(s, whole.a) catch { Bad { .. } => fail p.wrong("bad string literal", t) }
+}
+
+priv fn Parser.number(mut p: Parser, mut h: Heap, t: Tok, bare: bool) -> Val fails { ParseError } {
+    let s = std.bytes.Bytes.new()
+    for c in p.text(t) { if c != '_' { s.push_byte(c) } }
+    h.parse_num(s) catch { Bad { .. } => {
+        // take() looks at its number itself, and names it in its own message.
+        if bare { fail p.wrong("take() expects a non-negative integer literal", t) }
+        fail ParseError { msg: h.err.to_str() ?? "", at: .None }
+    } }
+}
+
+priv fn Parser.constant(mut p: Parser, v: Val) -> u64 fails { ParseError } { p.add(Ex.Const { v }, 1)? }
+
+priv fn Parser.primary(mut p: Parser, mut h: Heap) -> u64 fails { ParseError } {
+    let t = p.peek(0)
+    match t.kind {
+        .Num => {
+            p.i += 1
+            let v = p.number(mut h, t, false)?
+            return p.constant(v)?
+        }
+        .Str => {
+            p.i += 1
+            let v = p.string_literal(mut h, t)?
+            return p.constant(v)?
+        }
+        .Var => {
+            if !std.bytes.eq(p.text(t), "$$acc") { fail p.wrong("unknown variable", t) }
+            p.i += 1
+            if !p.acc_scope { fail p.wrong("$$acc is only defined in the step of acc/scan", t) }
+            return p.add(Ex.Acc, 1)?
+        }
+        _ => {}
+    }
+    if p.is_at(".", 0) {
+        let dot = p.add(Ex.Dot, 1)?
+        if p.field_follows() {
+            let key = p.field_name(mut h)?
+            return p.add(Ex.Field { base: dot, key }, 2)?
+        }
+        p.i += 1
+        return dot
+    }
+    if p.accept("(") {
+        let e = p.expr(mut h)?
+        p.expect(")")?
+        return e
+    }
+    if p.accept("[") {
+        let items: Vec<u64> = []
+        if !p.accept("]") {
+            items.push(p.expr(mut h)?)
+            while p.accept(",") { items.push(p.expr(mut h)?) }
+            p.expect("]")?
+        }
+        let from = p.keep(items)
+        return p.add(Ex.Arr { from, count: items.len() }, p.highest(items) + 1)?
+    }
+    if p.accept("{") { return p.object(mut h)? }
+    if t.kind is .Ident {
+        if p.accept("true") { return p.constant(boolean(true))? }
+        if p.accept("false") { return p.constant(boolean(false))? }
+        if p.accept("null") { return p.constant(NULL)? }
+        if p.accept("if") {
+            let c = p.expr(mut h)?
+            p.expect("then")?
+            let yes = p.expr(mut h)?
+            p.expect("else")?
+            let no = p.expr(mut h)?
+            return p.add(Ex.If { c, yes, no }, std.num.max(p.above(c, yes), p.out.height[no] + 1))?
+        }
+        if p.is_at("(", 1) { if function(p.text(t)) is .Some(f) { return p.call(mut h, f, t)? } }
+        let words: [str; 8] = ["with", "by", "then", "else", "and", "or", "not", "if"]
+        for w in words { if p.is_at(w, 0) { fail p.wrong("unexpected keyword", t) } }
+        fail p.wrong("unknown name (fields are written .name)", t)
+    }
+    fail p.wrong("expected an expression", t)
+}
+
+priv fn Parser.keep(mut p: Parser, items: Vec<u64>) -> u64 {
+    let from = p.out.kids.len()
+    for x in items { p.out.kids.push(x) }
+    from
+}
+
+priv fn Parser.highest(p: Parser, items: Vec<u64>) -> u64 {
+    let m: u64 = 0
+    for x in items { m = std.num.max(m, p.out.height[x]) }
+    m
+}
+
+priv fn Parser.object(mut p: Parser, mut h: Heap) -> u64 fails { ParseError } {
+    let items: Vec<u64> = []
+    let keys: Set<Vec<u8>> = Set.new()
+    if !p.accept("}") {
+        while true {
+            let t = p.next()
+            let key: Val = match t.kind {
+                .Ident => h.add_text(p.text(t))
+                .Str => p.string_literal(mut h, t)?
+                _ => fail p.wrong("expected an object key", t)
+            }
+            if !keys.insert(h.text(key).to_vec()) { fail p.wrong("duplicate key ${repr(h.text(key))}", t) }
+            p.expect(":")?
+            items.push(p.constant(key)?)
+            items.push(p.expr(mut h)?)
+            if !p.accept(",") { break }
+        }
+        p.expect("}")?
+    }
+    let from = p.keep(items)
+    p.add(Ex.Obj { from, count: items.len() / 2 }, p.highest(items) + 1)?
+}
+
+priv fn function(name: [u8]) -> Option<Fun> {
+    let names: [(str, Fun); 21] = [
+        ("int", Fun.Int), ("num", Fun.Num), ("round", Fun.Round), ("shift", Fun.Shift), ("div", Fun.Div), ("str", Fun.Str),
+        ("hex", Fun.Hex), ("abs", Fun.Abs), ("length", Fun.Length), ("keys", Fun.Keys), ("has", Fun.Has), ("type", Fun.Type),
+        ("test", Fun.Test), ("split", Fun.Split), ("join", Fun.Join), ("startswith", Fun.StartsWith), ("endswith", Fun.EndsWith),
+        ("lower", Fun.Lower), ("upper", Fun.Upper), ("fromdate", Fun.FromDate), ("todate", Fun.ToDate),
+    ]
+    for i in 0..names.len() { if std.bytes.eq(names[i].0, name) { return .Some(names[i].1) } }
+    .None
+}
+
+priv fn arity(f: Fun) -> u64 {
+    match f {
+        .Div => 3
+        .Round | .Shift | .Has | .Test | .Split | .Join | .StartsWith | .EndsWith => 2
+        _ => 1
+    }
+}
+
+priv fn Parser.call(mut p: Parser, mut h: Heap, f: Fun, name: Tok) -> u64 fails { ParseError } {
+    p.i += 1
+    p.expect("(")?
+    if f is .Test {
+        // The pattern must be written in the program: data never supplies one.
+        let a = p.expr(mut h)?
+        p.expect(",")?
+        let t = p.next()
+        if !(t.kind is .Str) { fail p.wrong("test() pattern must be a string literal", t) }
+        let pattern = p.string_literal(mut h, t) catch { ParseError { msg, .. } => fail p.wrong(msg, t) }
+        let rx = Regex.compile(h.text(pattern)) catch { BadPattern { msg } => {
+            let s = h.text(pattern)
+            fail p.wrong("invalid regex ${repr(s[0..first_chars(s, 40)])}: $msg", t)
+        } }
+        p.out.rx.push(move rx)
+        p.expect(")")?
+        return p.add(Ex.Test { a, rx: p.out.rx.len() - 1 }, p.out.height[a] + 1)?
+    }
+    let args: Vec<u64> = []
+    if !p.accept(")") {
+        args.push(p.expr(mut h)?)
+        while p.accept(",") { args.push(p.expr(mut h)?) }
+        p.expect(")")?
+    }
+    let want = arity(f)
+    if args.len() != want {
+        let s = std.bytes.to_str(p.text(name)) ?? ""
+        fail p.wrong("$s() takes $want argument(s), got ${args.len()}", name)
+    }
+    let from = p.keep(args)
+    p.add(Ex.Call { f, from }, p.highest(args) + 1)?
+}
+
+/// Reads a program. Its constants go on the heap, below any record.
+pub fn compile(src: [u8], mut h: Heap) -> Program fails { ParseError } {
+    let toks = tokenize(src)?
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(src)
+    let out = Program { ex: [], height: [], kids: [], rx: [], stages: [] }
+    let p = Parser { src: move text, toks: move toks, i: 0, depth: 0, acc_scope: false, out: move out }
+    p.program(mut h)?
+    move p.out
+}

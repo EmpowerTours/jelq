@@ -1,0 +1,139 @@
+/// Multiplication of long numbers by a number-theoretic transform modulo p = 2^64 - 2^32 + 1.
+/// Each limb is split into three digits of base 1000. A product of n-digit numbers has coefficients
+/// under n * 10^6, far below p for any length that fits in memory, so the answer is exact.
+namespace jelq
+
+const P: u64 = 18_446_744_069_414_584_321
+
+@inline
+@overflow(wrap)
+priv fn p_add(a: u64, b: u64) -> u64 {
+    let s = a + b
+    let over = s < a
+    let t = s - P
+    if over || s >= P { t } else { s }
+}
+
+@inline
+@overflow(wrap)
+priv fn p_sub(a: u64, b: u64) -> u64 { if a >= b { a - b } else { a - b + P } }
+
+@inline
+@overflow(wrap)
+priv fn p_mul(a: u64, b: u64) -> u64 {
+    let lo = a * b
+    let hi = a.mul_hi(b)
+    let hh = hi >> 32
+    let hl = hi & 0xffff_ffff
+    let t = lo - hh
+    if lo < hh { t = t - 0xffff_ffff }
+    let m = (hl << 32) - hl
+    let s = t + m
+    if s < t { s = s + 0xffff_ffff }
+    if s >= P { s - P } else { s }
+}
+
+priv fn p_pow(a: u64, e: u64) -> u64 {
+    let r: u64 = 1
+    let b = a
+    let k = e
+    while k > 0 {
+        if k & 1 == 1 { r = p_mul(r, b) }
+        b = p_mul(b, b)
+        k = k >> 1
+    }
+    r
+}
+
+/// Powers of a root of order n: w[i] for i < n/2.
+priv fn roots(root: u64, n: u64) -> Vec<u64> {
+    let w: Vec<u64> = Vec.with_capacity(n / 2)
+    let x: u64 = 1
+    for _i in 0..n / 2 {
+        w.push(x)
+        x = p_mul(x, root)
+    }
+    w
+}
+
+/// Forward transform, natural order in, bit-reversed order out.
+priv fn forward(mut a: Vec<u64>, w: [u64]) {
+    let n = a.len()
+    let len = n / 2
+    let step: u64 = 1
+    while len > 0 {
+        let s: u64 = 0
+        while s < n {
+            let x = a.slice_mut(s, s + 2 * len)
+            for i in 0..len {
+                let u = x[i]
+                let v = x[i + len]
+                x[i] = p_add(u, v)
+                x[i + len] = p_mul(p_sub(u, v), w[i * step])
+            }
+            s += 2 * len
+        }
+        len = len / 2
+        step *= 2
+    }
+}
+
+/// Inverse transform, bit-reversed order in, natural order out, not yet divided by n.
+priv fn backward(mut a: Vec<u64>, w: [u64]) {
+    let n = a.len()
+    let len: u64 = 1
+    let step = n / 2
+    while len < n {
+        let s: u64 = 0
+        while s < n {
+            let x = a.slice_mut(s, s + 2 * len)
+            for i in 0..len {
+                let u = x[i]
+                let v = p_mul(x[i + len], w[i * step])
+                x[i] = p_add(u, v)
+                x[i + len] = p_sub(u, v)
+            }
+            s += 2 * len
+        }
+        len *= 2
+        step = step / 2
+    }
+}
+
+priv fn spread(a: [u32], n: u64) -> Vec<u64> {
+    let r: Vec<u64> = Vec.with_capacity(n)
+    for x in a {
+        r.push((x % 1000).to_u64())
+        r.push((x / 1000 % 1000).to_u64())
+        r.push((x / 1_000_000).to_u64())
+    }
+    while r.len() < n { r.push(0) }
+    r
+}
+
+pub fn ntt_mul(a: [u32], b: [u32], mut r: Vec<u32>) {
+    let need = (a.len() + b.len()) * 3
+    let n: u64 = 2
+    while n < need { n *= 2 }
+    let root = p_pow(7, (P - 1) / n)
+    let w = roots(root, n)
+    let x = spread(a, n)
+    let y = spread(b, n)
+    forward(mut x, w)
+    forward(mut y, w)
+    for i in 0..n { x[i] = p_mul(x[i], y[i]) }
+    w = roots(p_pow(root, P - 2), n)
+    backward(mut x, w)
+    let inv = p_pow(n, P - 2)
+    r.clear()
+    r.reserve(a.len() + b.len())
+    let c: u64 = 0
+    for i in 0..a.len() + b.len() {
+        let t0 = p_mul(x[3 * i], inv) + c
+        let t1 = p_mul(x[3 * i + 1], inv) + t0 / 1000
+        let t2 = p_mul(x[3 * i + 2], inv) + t1 / 1000
+        c = t2 / 1000
+        r.push((t0 % 1000 + t1 % 1000 * 1000 + t2 % 1000 * 1_000_000).to_u32())
+    }
+    assert c == 0
+}

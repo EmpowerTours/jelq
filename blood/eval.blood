@@ -1,0 +1,489 @@
+/// What programs compute: the value of an expression for one record.
+namespace jelq
+
+pub fn kind_name(v: Val) -> str {
+    match v.kind {
+        .Null => "null"
+        .Bool => "boolean"
+        .Num => "number"
+        .Str => "string"
+        .Arr => "array"
+        .Obj => "object"
+    }
+}
+
+pub fn Heap.expects(mut h: Heap, what: str, want: str, v: Val) -> Bad { h.stop("$what expects $want, got ${kind_name(v)}") }
+
+pub fn Heap.truth(mut h: Heap, v: Val, what: str) -> bool fails { Bad } {
+    if !(v.kind is .Bool) { fail h.expects(what, "boolean", v) }
+    v.a == 1
+}
+
+pub fn Heap.need_num(mut h: Heap, v: Val, what: str) fails { Bad } { if !(v.kind is .Num) { fail h.expects(what, "number", v) } }
+
+priv fn Heap.need_str(mut h: Heap, v: Val, what: str) fails { Bad } { if !(v.kind is .Str) { fail h.expects(what, "string", v) } }
+
+/// The order of two numbers or two strings.
+pub fn Heap.order(mut h: Heap, a: Val, b: Val) -> Ordering fails { Bad } {
+    if a.kind is .Num && b.kind is .Num { return h.cmp(a, b) }
+    if a.kind is .Str && b.kind is .Str { return std.bytes.cmp(h.text(a), h.text(b)) }
+    fail h.stop("cannot order ${kind_name(a)} and ${kind_name(b)}")
+}
+
+priv fn Heap.join_two(mut h: Heap, a: Val, b: Val) -> Val {
+    let at = h.bytes.len()
+    let n = (a.e + b.e).to_u64()
+    h.bytes.reserve(n)
+    h.copy_text(a)
+    h.copy_text(b)
+    str_at(at, n)
+}
+
+/// Appends a copy of v's text to the heap's text.
+priv fn Heap.copy_text(mut h: Heap, v: Val) {
+    let n = v.e.to_u64()
+    let src = v.a
+    if n == 0 { return }
+    h.dig.clear()
+    h.dig.push_bytes(h.bytes.view_range(src, src + n))
+    h.bytes.push_bytes(h.dig)
+}
+
+priv fn op_name(op: Bop) -> str {
+    match op {
+        .Sub => "'-'"
+        .Mul => "'*'"
+        .Div => "'/'"
+        .FloorDiv => "'//'"
+        .Mod => "'%'"
+        _ => ""
+    }
+}
+
+priv fn Heap.binary(mut h: Heap, op: Bop, a: Val, b: Val) -> Val fails { Bad } {
+    match op {
+        .Add => {
+            if a.kind is .Num && b.kind is .Num { return h.add(a, b)? }
+            if a.kind is .Str && b.kind is .Str { return h.join_two(a, b) }
+            fail h.stop("cannot add ${kind_name(a)} and ${kind_name(b)}")
+        }
+        .Sub | .Mul | .Div | .FloorDiv | .Mod => {
+            if !(a.kind is .Num) || !(b.kind is .Num) {
+                h.need_num(a, op_name(op))?
+                h.need_num(b, op_name(op))?
+            }
+            match op {
+                .Sub => h.sub(a, b)?
+                .Mul => h.mul(a, b)?
+                .Div => h.exact_div(a, b)?
+                .FloorDiv => h.floor_divmod(a, b)?.0
+                _ => h.floor_divmod(a, b)?.1
+            }
+        }
+        .Eq => boolean(h.same(a, b, 0)?)
+        .Ne => boolean(!h.same(a, b, 0)?)
+        .Lt => boolean(h.order(a, b)? is .Less)
+        .Gt => boolean(h.order(a, b)? is .Greater)
+        .Le => boolean(!(h.order(a, b)? is .Greater))
+        .Ge => boolean(!(h.order(a, b)? is .Less))
+    }
+}
+
+priv fn Heap.index(mut h: Heap, base: Val, key: Val) -> Val fails { Bad } {
+    if base.kind is .Null { return NULL }
+    if base.kind is .Obj && key.kind is .Str { return h.field(base, key) ?? NULL }
+    if base.kind is .Arr && key.kind is .Num {
+        if !h.is_integral(key) {
+            let s = h.brief(key)
+            fail h.stop("array index must be an integer, got $s")
+        }
+        let i = h.as_i64(key) ?? std.i64.MAX
+        if i >= base.e || i < -base.e { return NULL }
+        let at = if i < 0 { i + base.e } else { i }
+        return h.vals[base.a + at.to_u64()]
+    }
+    fail h.stop("cannot index ${kind_name(base)} with ${kind_name(key)}")
+}
+
+/// The value of expression `i` for record v, with $$acc = a.
+pub fn Program.eval(p: Program, mut h: Heap, i: u64, v: Val, a: Val) -> Val fails { Bad } {
+    match p.ex[i] {
+        .Const { v: c } => c
+        .Dot => v
+        .Acc => a
+        .Field { base, key } => {
+            let b = if p.ex[base] is .Dot { v } else { p.eval(mut h, base, v, a)? }
+            if b.kind is .Obj { return h.field(b, key) ?? NULL }
+            h.index(b, key)?
+        }
+        .Index { base, key } => {
+            let b = p.eval(mut h, base, v, a)?
+            let k = p.eval(mut h, key, v, a)?
+            h.index(b, k)?
+        }
+        .Coalesce { a: l, b: r } => {
+            let x = p.eval(mut h, l, v, a)?
+            if x.kind is .Null { p.eval(mut h, r, v, a)? } else { x }
+        }
+        .Or { a: l, b: r } => {
+            let x = p.eval(mut h, l, v, a)?
+            if h.truth(x, "'or'")? { return boolean(true) }
+            let y = p.eval(mut h, r, v, a)?
+            boolean(h.truth(y, "'or'")?)
+        }
+        .And { a: l, b: r } => {
+            let x = p.eval(mut h, l, v, a)?
+            if !h.truth(x, "'and'")? { return boolean(false) }
+            let y = p.eval(mut h, r, v, a)?
+            boolean(h.truth(y, "'and'")?)
+        }
+        .Not { a: e } => {
+            let x = p.eval(mut h, e, v, a)?
+            boolean(!h.truth(x, "'not'")?)
+        }
+        .Neg { a: e } => {
+            let x = p.eval(mut h, e, v, a)?
+            h.need_num(x, "unary '-'")?
+            negated(x)
+        }
+        .Bin { op, a: l, b: r } => {
+            let x = p.eval(mut h, l, v, a)?
+            let y = p.eval(mut h, r, v, a)?
+            h.binary(op, x, y)?
+        }
+        .If { c, yes, no } => {
+            let x = p.eval(mut h, c, v, a)?
+            let way = if h.truth(x, "'if'")? { yes } else { no }
+            p.eval(mut h, way, v, a)?
+        }
+        .Arr { from, count } => {
+            let at = h.tmp.len()
+            for k in from..from + count {
+                let x = p.eval(mut h, p.kids[k], v, a)?
+                h.tmp.push(x)
+            }
+            h.close(.Arr, at)
+        }
+        .Obj { from, count } => {
+            let at = h.tmp.len()
+            for k in from..from + 2 * count {
+                let x = p.eval(mut h, p.kids[k], v, a)?
+                h.tmp.push(x)
+            }
+            h.close(.Obj, at)
+        }
+        .Test { a: e, rx } => {
+            let x = p.eval(mut h, e, v, a)?
+            h.need_str(x, "test()")?
+            boolean(p.rx[rx].search(h.text(x)))
+        }
+        .Call { f, from } => {
+            let x = p.eval(mut h, p.kids[from], v, a)?
+            let n = arity(f)
+            let y = if n > 1 { p.eval(mut h, p.kids[from + 1], v, a)? } else { NULL }
+            let z = if n > 2 { p.eval(mut h, p.kids[from + 2], v, a)? } else { NULL }
+            h.call(f, x, y, z)?
+        }
+    }
+}
+
+/// The first 40 characters of a value's JSON text.
+priv fn Heap.sample(mut h: Heap, v: Val) -> str fails { Bad } {
+    let t = std.bytes.Bytes.new()
+    h.encode(v, mut t, 1)?
+    let s: [u8] = t
+    std.bytes.to_str(s[0..first_chars(s, 40)]) ?? ""
+}
+
+priv fn hex_text(s: [u8]) -> bool {
+    if s.len() < 3 || s[0] != '0' || s[1] != 'x' { return false }
+    for i in 2..s.len() { if hex_value(s[i]).is_none() { return false } }
+    true
+}
+
+priv fn Heap.from_text(mut h: Heap, v: Val, whole_only: bool) -> Option<Val> fails { Bad } {
+    let s: Vec<u8> = h.text(v).to_vec()
+    if hex_text(s) { return .Some(h.from_hex(s.view_of()[2..s.len()])) }
+    if s.len() == 0 || number_end(s, 0) != s.len() { return .None }
+    if whole_only { for c in s { if c == '.' || c == 'e' || c == 'E' { return .None } } }
+    .Some(h.parse_num(s)?)
+}
+
+priv fn Heap.call(mut h: Heap, f: Fun, x: Val, y: Val, z: Val) -> Val fails { Bad } {
+    match f {
+        .Int => {
+            if x.kind is .Num { return h.need_int(x, "int()")? }
+            if x.kind is .Str { if h.from_text(x, true)? is .Some(r) { return r } }
+            let s = h.sample(x)?
+            fail h.stop("int() cannot convert ${kind_name(x)} $s (num() accepts decimals)")
+        }
+        .Num => {
+            if x.kind is .Num { return x }
+            if x.kind is .Str { if h.from_text(x, false)? is .Some(r) { return r } }
+            let s = h.sample(x)?
+            fail h.stop("num() cannot convert ${kind_name(x)} $s")
+        }
+        .Round => {
+            h.need_num(x, "round()")?
+            h.need_num(y, "round()")?
+            h.round(x, y)?
+        }
+        .Shift => {
+            h.need_num(x, "shift()")?
+            h.need_num(y, "shift()")?
+            h.shift(x, y)?
+        }
+        .Div => {
+            h.need_num(x, "div()")?
+            h.need_num(y, "div()")?
+            h.need_num(z, "div()")?
+            h.round_div(x, y, z)?
+        }
+        .Str => {
+            if x.kind is .Str { return x }
+            if x.kind is .Num { return h.add_num_text(x)? }
+            fail h.stop("str() expects number or string, got ${kind_name(x)}")
+        }
+        .Hex => {
+            h.need_num(x, "hex()")?
+            let n = h.need_int(x, "hex()")?
+            if n.neg { fail h.stop("hex() expects a non-negative integer") }
+            h.add_hex_text(n)?
+        }
+        .Abs => {
+            h.need_num(x, "abs()")?
+            magnitude(x)
+        }
+        .Length => match x.kind {
+            .Str => integer(char_count(h.text(x)))
+            .Arr | .Obj => integer(x.e.to_u64())
+            _ => fail h.stop("length() expects string, array or object, got ${kind_name(x)}")
+        }
+        .Keys => {
+            if !(x.kind is .Obj) { fail h.expects("keys()", "object", x) }
+            let at = h.tmp.len()
+            for i in 0..x.e.to_u64() { h.tmp.push(h.vals[x.a + 2 * i]) }
+            h.close(.Arr, at)
+        }
+        .Has => {
+            h.need_str(y, "has()")?
+            if !(x.kind is .Obj) { fail h.expects("has()", "object", x) }
+            boolean(h.field(x, y).is_some())
+        }
+        .Type => h.add_text(kind_name(x))
+        .Split => {
+            h.need_str(x, "split()")?
+            h.need_str(y, "split()")?
+            if y.e == 0 { fail h.stop("split() separator must not be empty") }
+            let at = h.tmp.len()
+            let end = x.a + x.e.to_u64()
+            let wide = y.e.to_u64()
+            let from = x.a
+            while true {
+                let s: [u8] = h.bytes
+                let k = std.bytes.find(s, from, end, s[y.a..y.a + wide])
+                h.tmp.push(str_at(from, k - from))
+                if k >= end { break }
+                from = k + wide
+            }
+            h.close(.Arr, at)
+        }
+        .Join => {
+            if !(x.kind is .Arr) { fail h.expects("join()", "array", x) }
+            h.need_str(y, "join()")?
+            let n = x.e.to_u64()
+            for i in 0..n {
+                let k = h.vals[x.a + i]
+                if !(k.kind is .Str) { fail h.stop("join() expects an array of strings, found ${kind_name(k)} (convert with str())") }
+            }
+            let at = h.bytes.len()
+            for i in 0..n {
+                if i > 0 { h.copy_text(y) }
+                h.copy_text(h.vals[x.a + i])
+            }
+            str_at(at, h.bytes.len() - at)
+        }
+        .StartsWith | .EndsWith => {
+            let what = if f is .StartsWith { "startswith()" } else { "endswith()" }
+            h.need_str(x, what)?
+            h.need_str(y, what)?
+            if y.e > x.e { return boolean(false) }
+            let s = h.text(x)
+            let n = y.e.to_u64()
+            let part = if f is .StartsWith { s[0..n] } else { s[s.len() - n..s.len()] }
+            boolean(std.bytes.eq(part, h.text(y)))
+        }
+        .Lower | .Upper => {
+            h.need_str(x, if f is .Lower { "lower()" } else { "upper()" })?
+            let s: Vec<u8> = h.text(x).to_vec()
+            let at = h.bytes.len()
+            push_cased(s, f is .Upper, mut h.bytes)
+            str_at(at, h.bytes.len() - at)
+        }
+        .FromDate => {
+            h.need_str(x, "fromdate()")?
+            h.from_date(x)?
+        }
+        .ToDate => {
+            h.need_num(x, "todate()")?
+            h.to_date(x)?
+        }
+        .Test => fail h.stop("test() is read by the parser")
+    }
+}
+
+// -- dates
+
+const FIRST_SECOND: i64 = -62_135_596_800
+const AFTER_LAST_SECOND: i64 = 253_402_300_800
+
+/// Days since 1970-01-01 of a date in the Gregorian calendar.
+priv fn days_of(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = y / 400
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+priv fn month_days(y: i64, m: i64) -> i64 {
+    match m {
+        2 => if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+/// Two or four digits at s[at..], or -1.
+priv fn digits_at(s: [u8], at: u64, n: u64) -> i64 {
+    if at + n > s.len() { return -1 }
+    let x: i64 = 0
+    for i in at..at + n {
+        if !is_digit(s[i]) { return -1 }
+        x = x * 10 + (s[i] - '0').to_i64()
+    }
+    x
+}
+
+priv fn Heap.date_error(mut h: Heap, s: [u8], what: str) -> Bad {
+    let t = repr(s[0..first_chars(s, 40)])
+    h.stop("fromdate() invalid date $t: $what")
+}
+
+/// ISO 8601 date, or date and time with a zone, to seconds since 1970.
+priv fn Heap.from_date(mut h: Heap, v: Val) -> Val fails { Bad } {
+    let s: Vec<u8> = h.text(v).to_vec()
+    let n = s.len()
+    let y = digits_at(s, 0, 4)
+    let mo = digits_at(s, 5, 2)
+    let d = digits_at(s, 8, 2)
+    let good = y >= 0 && mo >= 0 && d >= 0 && s[4] == '-' && s[7] == '-'
+    let hour: i64 = 0
+    let min: i64 = 0
+    let sec: i64 = 0
+    let frac_from: u64 = 0
+    let frac_to: u64 = 0
+    let zone: u64 = 0
+    let clock = false
+    if good && n > 10 {
+        hour = digits_at(s, 11, 2)
+        min = digits_at(s, 14, 2)
+        clock = hour >= 0 && min >= 0 && (s[10] == 'T' || s[10] == 't' || s[10] == ' ') && s[13] == ':'
+        good = clock
+        let i: u64 = 16
+        if good && i < n && s[i] == ':' {
+            sec = digits_at(s, 17, 2)
+            good = sec >= 0
+            i = 19
+            if good && i + 1 < n && s[i] == '.' && is_digit(s[i + 1]) {
+                frac_from = i + 1
+                i += 1
+                while i < n && is_digit(s[i]) { i += 1 }
+                frac_to = i
+            }
+        }
+        if good {
+            zone = i
+            let utc = i + 1 == n && (s[i] == 'Z' || s[i] == 'z')
+            let off = i + 6 == n && (s[i] == '+' || s[i] == '-') && digits_at(s, i + 1, 2) >= 0 && s[i + 3] == ':' && digits_at(s, i + 4, 2) >= 0
+            good = utc || off
+        }
+    }
+    if !good {
+        let hint = clock && std.bytes.find_byte(s, 16, n, '\n') >= n
+        let t = repr(s.view_of()[0..first_chars(s, 40)])
+        fail h.stop("fromdate() cannot parse $t${if hint { " (add a timezone such as Z)" } else { "" }}")
+    }
+    if y < 1 { fail h.date_error(s, "year 0 is out of range") }
+    if mo < 1 || mo > 12 { fail h.date_error(s, "month must be in 1..12") }
+    if d < 1 || d > month_days(y, mo) { fail h.date_error(s, "day is out of range for month") }
+    if hour > 23 { fail h.date_error(s, "hour must be in 0..23") }
+    if min > 59 { fail h.date_error(s, "minute must be in 0..59") }
+    if sec > 59 { fail h.date_error(s, "second must be in 0..59") }
+    let t = days_of(y, mo, d) * 86_400 + hour * 3600 + min * 60 + sec
+    if zone > 0 && s[zone] != 'Z' && s[zone] != 'z' {
+        let zh = digits_at(s, zone + 1, 2)
+        let zm = digits_at(s, zone + 4, 2)
+        if zh > 23 || zm > 59 {
+            let o = repr(s.view_of()[zone..n])
+            let w = repr(s.view_of()[0..first_chars(s, 40)])
+            fail h.stop("fromdate() invalid timezone offset $o in $w")
+        }
+        let off = zh * 3600 + zm * 60
+        t = if s[zone] == '+' { t - off } else { t + off }
+    }
+    let whole = small(t < 0, t.abs().to_u64(), 0)
+    if frac_to == 0 { return whole }
+    let f = std.bytes.Bytes.new()
+    f.push_str("0.")
+    f.push_bytes(s.view_of()[frac_from..frac_to])
+    let part = h.parse_num(f)?
+    h.add(whole, part)?
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, x: i64, width: u64) {
+    push_zeros(mut out, width - digits_u64(x.to_u64()))
+    out.push_u64(x.to_u64())
+}
+
+/// Seconds since 1970 to ISO 8601 text, with any fraction kept whole.
+priv fn Heap.to_date(mut h: Heap, x: Val) -> Val fails { Bad } {
+    let first = small(true, FIRST_SECOND.abs().to_u64(), 0)
+    let after = integer(AFTER_LAST_SECOND.to_u64())
+    if h.cmp(x, first) is .Less || !(h.cmp(x, after) is .Less) {
+        let s = h.brief(x)
+        fail h.stop("todate() out of range (years 0001-9999): $s")
+    }
+    let (w, frac) = h.floor_divmod(x, integer(1))?
+    let t = h.as_i64(w) ?? 0
+    let days = if t >= 0 { t / 86_400 } else { -((-t + 86_399) / 86_400) }
+    let rest = t - days * 86_400
+    // Civil date from days, counted from March 1st of year 0.
+    let z = days + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1i64 } else { 0i64 })
+    let out = std.bytes.Bytes.new()
+    push_padded(mut out, y, 4)
+    out.push_byte('-')
+    push_padded(mut out, m, 2)
+    out.push_byte('-')
+    push_padded(mut out, doy - (153 * mp + 2) / 5 + 1, 2)
+    out.push_byte('T')
+    push_padded(mut out, rest / 3600, 2)
+    out.push_byte(':')
+    push_padded(mut out, rest / 60 % 60, 2)
+    out.push_byte(':')
+    push_padded(mut out, rest % 60, 2)
+    if !is_zero(frac) {
+        let t2 = std.bytes.Bytes.new()
+        push_num(h.limbs, mut h.dig, frac, mut t2)
+        out.push_bytes(t2.view_range(1, t2.len()))
+    }
+    out.push_byte('Z')
+    h.add_text(out)
+}

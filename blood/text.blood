@@ -1,0 +1,245 @@
+/// Text. Strings are UTF-8, plus one thing UTF-8 has no room for: half of a surrogate pair, which JSON
+/// can spell ("\ud800") and Jelq keeps. It is held in the three bytes UTF-8 would have given it.
+namespace jelq
+
+@derive(Copy)
+pub struct Ch {
+    pub c: u32
+    pub len: u64
+}
+
+/// The character at s[i]. s is well-formed in the sense above.
+pub fn char_at(s: [u8], i: u64) -> Ch {
+    let b = s[i].to_u32()
+    if b < 0x80 { return Ch { c: b, len: 1 } }
+    if b < 0xe0 { return Ch { c: ((b & 0x1f) << 6) | (s[i + 1].to_u32() & 0x3f), len: 2 } }
+    if b < 0xf0 {
+        return Ch { c: ((b & 0x0f) << 12) | ((s[i + 1].to_u32() & 0x3f) << 6) | (s[i + 2].to_u32() & 0x3f), len: 3 }
+    }
+    Ch {
+        c: ((b & 0x07) << 18) | ((s[i + 1].to_u32() & 0x3f) << 12) | ((s[i + 2].to_u32() & 0x3f) << 6) | (s[i + 3].to_u32() & 0x3f),
+        len: 4,
+    }
+}
+
+/// Where the character that ends just before i starts.
+pub fn char_before(s: [u8], i: u64) -> u64 {
+    let k = i - 1
+    while s[k] & 0xc0 == 0x80 { k -= 1 }
+    k
+}
+
+pub fn push_char(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xc0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xe0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    }
+}
+
+/// How many characters s has.
+pub fn char_count(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s { if b & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// The bytes of the first n characters.
+pub fn first_chars(s: [u8], n: u64) -> u64 {
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < s.len() && k < n {
+        i += char_at(s, i).len
+        k += 1
+    }
+    i
+}
+
+/// Where the first broken UTF-8 sequence starts, if there is one. Surrogates count as broken.
+pub fn utf8_fault(s: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s[i]
+        if b < 0x80 {
+            i += 1
+            continue
+        }
+        let more: u64 = if b >= 0xc2 && b < 0xe0 { 1 } else if b >= 0xe0 && b < 0xf0 { 2 } else if b >= 0xf0 && b < 0xf5 { 3 } else { 0 }
+        if more == 0 || i + more >= n { return .Some(i) }
+        for k in 1..=more { if s[i + k] & 0xc0 != 0x80 { return .Some(i) } }
+        let c = s[i + 1]
+        if b == 0xe0 && c < 0xa0 || b == 0xed && c > 0x9f || b == 0xf0 && c < 0x90 || b == 0xf4 && c > 0x8f { return .Some(i) }
+        i += more + 1
+    }
+    .None
+}
+
+/// Is c inside one of the sorted runs?
+pub fn in_ranges(t: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = t.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > t[mid * 2 + 1] { lo = mid + 1 } else { hi = mid }
+    }
+    lo < t.len() / 2 && c >= t[lo * 2]
+}
+
+/// The row of a sorted table, `wide` numbers to a row, that starts with c.
+pub fn row_of(t: [u32], wide: u64, c: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = t.len() / wide
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t[mid * wide] < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < t.len() / wide && t[lo * wide] == c { .Some(lo * wide) } else { .None }
+}
+
+pub fn is_space(c: u32) -> bool {
+    if c < 0x80 { return c == 0x20 || (c >= 0x09 && c <= 0x0d) || (c >= 0x1c && c <= 0x1f) }
+    in_ranges(SPACE_RANGES, c)
+}
+
+/// Python's strip(): the part of s without white space at its ends.
+pub fn strip(s: [u8]) -> (u64, u64) {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to {
+        if s[from] > 0x20 && s[from] < 0x80 { break }
+        let ch = char_at(s, from)
+        if !is_space(ch.c) { break }
+        from += ch.len
+    }
+    while to > from {
+        if s[to - 1] > 0x20 && s[to - 1] < 0x80 { break }
+        let k = char_before(s, to)
+        if !is_space(char_at(s, k).c) { break }
+        to = k
+    }
+    (from, to)
+}
+
+pub fn push_hex(mut out: std.bytes.Bytes, c: u32, width: u32) {
+    let k = width
+    while k > 0 {
+        k -= 1
+        out.push_byte(HEX_DIGITS[((c >> (k * 4)) & 15).to_u64()])
+    }
+}
+
+/// Python's repr() of a string, as error messages show it.
+pub fn repr(s: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let single = false
+    let double = false
+    for b in s {
+        if b == '\'' { single = true }
+        if b == '"' { double = true }
+    }
+    let quote: u8 = if single && !double { '"' } else { '\'' }
+    out.push_byte(quote)
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = char_at(s, i)
+        let c = ch.c
+        if c == quote.to_u32() || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c.to_u8())
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c >= 0x20 && c < 0x7f || c >= 0x80 && in_ranges(PLAIN_RANGES, c) {
+            push_char(mut out, c)
+        } else if c < 0x100 {
+            out.push_str("\\x")
+            push_hex(mut out, c, 2)
+        } else if c < 0x10000 {
+            out.push_str("\\u")
+            push_hex(mut out, c, 4)
+        } else {
+            out.push_str("\\U")
+            push_hex(mut out, c, 8)
+        }
+        i += ch.len
+    }
+    out.push_byte(quote)
+    out.to_str() ?? ""
+}
+
+/// Text for the error stream: what UTF-8 can't hold is written as an escape.
+pub fn printable(s: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = char_at(s, i)
+        if ch.c >= 0xd800 && ch.c < 0xe000 {
+            out.push_str("\\u")
+            push_hex(mut out, ch.c, 4)
+        } else {
+            push_char(mut out, ch.c)
+        }
+        i += ch.len
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sigma_ends_word(s: [u8], at: u64, len: u64) -> bool {
+    let i = at
+    let before = false
+    while i > 0 {
+        i = char_before(s, i)
+        let c = char_at(s, i).c
+        if in_ranges(SIGMA_SKIP, c) { continue }
+        before = in_ranges(SIGMA_LETTER, c)
+        break
+    }
+    if !before { return false }
+    let j = at + len
+    while j < s.len() {
+        let ch = char_at(s, j)
+        if !in_ranges(SIGMA_SKIP, ch.c) { return !in_ranges(SIGMA_LETTER, ch.c) }
+        j += ch.len
+    }
+    true
+}
+
+/// Python's str.lower() and str.upper(), which know about characters that change length.
+pub fn push_cased(s: [u8], upper: bool, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        if b < 0x80 {
+            out.push_byte(if upper && b >= 'a' && b <= 'z' { b - 32 } else if !upper && b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            i += 1
+            continue
+        }
+        let ch = char_at(s, i)
+        let one: [u32] = if upper { UPPER_ONE } else { LOWER_ONE }
+        let more: [u32] = if upper { UPPER_MORE } else { LOWER_MORE }
+        if !upper && ch.c == 0x3a3 {
+            push_char(mut out, if sigma_ends_word(s, i, ch.len) { 0x3c2 } else { 0x3c3 })
+        } else if row_of(one, 2, ch.c) is .Some(k) {
+            push_char(mut out, one[k + 1])
+        } else if row_of(more, 4, ch.c) is .Some(k) {
+            for j in 1..4 { if more[k + j] != 0 { push_char(mut out, more[k + j]) } }
+        } else {
+            push_char(mut out, ch.c)
+        }
+        i += ch.len
+    }
+}

@@ -1,0 +1,241 @@
+/// The stages of a program, and records flowing through them. Every stage is done with a record before
+/// the next one is read; only folds keep anything between records.
+namespace jelq
+
+/// What a fold keeps: one accumulator, or one for each key.
+struct FoldState {
+    start: Kept
+    acc: Kept
+    index: std.SecureMap<Vec<u8>, ()>
+    /// The first spelling of each key, in the order they came; what they hold is together in key_data.
+    keys: Vec<Val>
+    key_data: Blob
+    accs: Vec<Kept>
+}
+
+pub struct Runner {
+    p: Program
+    h: Heap
+    /// The constants of the program end here; each record starts from it.
+    base: Mark
+    folds: Vec<FoldState>
+    /// Which fold state a stage has, and how many records a take() has passed on.
+    slot: Vec<u64>
+    passed: Vec<u64>
+    /// Stages up to this one (counted from 1) will ask for nothing more.
+    closed: u64
+    lineno: u64
+    out: std.bytes.Bytes
+    /// The failure came from writing a result, not from computing one.
+    writing: bool
+}
+
+/// The reader of the output has gone away.
+pub struct Gone {}
+
+/// Results wait in memory until this many bytes are there or the next record has to be waited for.
+const OUT_SIZE: u64 = 65_536
+
+pub fn Runner.new(move p: Program, move h: Heap) -> Runner needs { std.sys.Random } fails { std.sys.IoError } {
+    let folds: Vec<FoldState> = []
+    let slot: Vec<u64> = []
+    let passed: Vec<u64> = []
+    for s in p.stages {
+        slot.push(folds.len())
+        passed.push(0)
+        if s is .Fold { .. } {
+            folds.push(FoldState { start: Kept.new(), acc: Kept.new(), index: std.SecureMap.new<Vec<u8>, ()>()?, keys: [], key_data: Blob.new(), accs: [] })
+        }
+    }
+    Runner { base: h.mark(), p: move p, h: move h, folds: move folds, slot: move slot, passed: move passed, closed: 0, lineno: 0, out: std.bytes.Bytes.new(), writing: false }
+}
+
+/// Starting values, last stage first, as the last stage is the one that asks first.
+pub fn Runner.start(mut r: Runner) fails { Bad } {
+    let k = r.p.stages.len()
+    while k > 0 {
+        k -= 1
+        match r.p.stages[k] {
+            .Take { n } => if n == 0 {
+                r.closed = k + 1
+                return
+            }
+            .Fold { init, .. } => {
+                let v = r.p.eval(mut r.h, init, NULL, NULL)?
+                let s = r.slot[k]
+                r.folds[s].start.save(r.h, v)
+                r.folds[s].acc.save(r.h, v)
+                r.h.release(r.base)
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn Runner.done(r: Runner) -> bool { r.closed > 0 }
+
+pub fn Runner.flush(mut r: Runner) needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    if r.out.len() == 0 { return }
+    let heard = std.sys.Stdio.write_out_or_broken_pipe(r.out)?
+    r.out.clear()
+    if !heard { fail Gone {} }
+}
+
+priv fn Runner.write(mut r: Runner, v: Val) needs { std.sys.Stdio } fails { Bad, std.sys.IoError, Gone } {
+    let from = r.out.len()
+    r.h.encode(v, mut r.out, 1) catch { Bad { .. } => {
+        r.out.truncate(from)
+        r.writing = true
+        fail Bad {}
+    } }
+    r.out.push_byte('\n')
+    if r.out.len() >= OUT_SIZE { r.flush()? }
+}
+
+/// The next accumulator.
+priv fn step(p: Program, mut h: Heap, f: Fold, v: Val, a: Val) -> Val fails { Bad } {
+    match f {
+        .Step { e } => p.eval(mut h, e, v, a)?
+        .Sum { e } => {
+            let x = p.eval(mut h, e, v, NULL)?
+            h.need_num(x, "sum()")?
+            h.add(a, x)?
+        }
+        .Count => h.add(a, small(false, 1, 0))?
+        .Min { e } => {
+            let x = p.eval(mut h, e, v, NULL)?
+            if !(x.kind is .Num) && !(x.kind is .Str) { fail h.expects("min()", "numbers or strings", x) }
+            if a.kind is .Null || h.order(x, a)? is .Less { x } else { a }
+        }
+        .Max { e } => {
+            let x = p.eval(mut h, e, v, NULL)?
+            if !(x.kind is .Num) && !(x.kind is .Str) { fail h.expects("max()", "numbers or strings", x) }
+            if a.kind is .Null || h.order(a, x)? is .Less { x } else { a }
+        }
+    }
+}
+
+priv fn Runner.pair(mut r: Runner, key: Val, value: Val) -> Val {
+    let at = r.h.tmp.len()
+    let a = r.h.add_text("key")
+    let b = r.h.add_text("value")
+    r.h.tmp.push(a)
+    r.h.tmp.push(key)
+    r.h.tmp.push(b)
+    r.h.tmp.push(value)
+    r.h.close(.Obj, at)
+}
+
+/// Sends a value through the stages from `from` on.
+priv fn Runner.push(mut r: Runner, from: u64, start: Val) needs { std.sys.Stdio } fails { Bad, std.sys.IoError, Gone } {
+    let v = start
+    let k = from
+    while k < r.p.stages.len() {
+        match r.p.stages[k] {
+            .Filter { e } => {
+                let x = r.p.eval(mut r.h, e, v, NULL)?
+                if !r.h.truth(x, "filter()")? { return }
+            }
+            .Map { e } => v = r.p.eval(mut r.h, e, v, NULL)?
+            .Expand { e } => {
+                let x = r.p.eval(mut r.h, e, v, NULL)?
+                if !(x.kind is .Arr) { fail r.h.expects("expand()", "array", x) }
+                for i in 0..x.e.to_u64() {
+                    let m = r.h.mark()
+                    r.push(k + 1, r.h.vals[x.a + i])?
+                    r.h.release(m)
+                    if r.closed > k { return }
+                }
+                return
+            }
+            .Take { n } => {
+                r.passed[k] += 1
+                if r.passed[k] >= n {
+                    r.push(k + 1, v)?
+                    r.closed = std.num.max(r.closed, k + 1)
+                    return
+                }
+            }
+            .Fold { step: f, key, by, each, .. } => {
+                let s = r.slot[k]
+                if by {
+                    let kv = r.p.eval(mut r.h, key, v, NULL)?
+                    r.h.canon.clear()
+                    r.h.push_canon(kv, 0)?
+                    let g: u64 = match r.folds[s].index.index_of_slice_opt(r.h.canon) {
+                        .Some(i) => i
+                        .None => {
+                            let i = r.folds[s].keys.len()
+                            let text: [u8] = r.h.canon
+                            let at = r.folds[s].index.put(text.to_vec(), ())
+                            assert at == i
+                            let name = r.folds[s].key_data.add(r.h, kv)
+                            r.folds[s].keys.push(name)
+                            let first = r.folds[s].start.load(mut r.h)
+                            let acc = Kept.new()
+                            acc.save(r.h, first)
+                            r.folds[s].accs.push(move acc)
+                            i
+                        }
+                    }
+                    let a = r.folds[s].accs[g].load(mut r.h)
+                    let next = step(r.p, mut r.h, f, v, a)?
+                    r.folds[s].accs[g].save(r.h, next)
+                    if !each { return }
+                    let name = r.folds[s].key_data.load(mut r.h, r.folds[s].keys[g])
+                    v = r.pair(name, next)
+                } else {
+                    let a = r.folds[s].acc.load(mut r.h)
+                    let next = step(r.p, mut r.h, f, v, a)?
+                    r.folds[s].acc.save(r.h, next)
+                    if !each { return }
+                    v = next
+                }
+            }
+        }
+        k += 1
+    }
+    r.write(v)?
+}
+
+/// One line of input, without its newline.
+pub fn Runner.line(mut r: Runner, line: [u8]) needs { std.sys.Stdio } fails { Bad, std.sys.IoError, Gone } {
+    r.lineno += 1
+    if std.bytes.find_non_ascii(line, 0, line.len()) < line.len() {
+        if utf8_fault(line) is .Some(at) { fail r.h.stop("not valid UTF-8 (byte ${at + 1})") }
+    }
+    let (from, to) = strip(line)
+    if from == to { return }
+    let text = line[from..to]
+    r.h.release(r.base)
+    let at = r.h.bytes.len()
+    r.h.bytes.push_bytes(text)
+    let v = r.h.decode(text, at)?
+    r.push(0, v)?
+}
+
+/// The input is over: folds hand on what they have.
+pub fn Runner.finish(mut r: Runner) needs { std.sys.Stdio } fails { Bad, std.sys.IoError, Gone } {
+    let k = r.closed
+    while k < r.p.stages.len() {
+        if r.p.stages[k] is .Fold { by, each, .. } && !each {
+            let s = r.slot[k]
+            if by {
+                let i: u64 = 0
+                while i < r.folds[s].keys.len() && r.closed <= k {
+                    r.h.release(r.base)
+                    let key = r.folds[s].key_data.load(mut r.h, r.folds[s].keys[i])
+                    let value = r.folds[s].accs[i].load(mut r.h)
+                    let v = r.pair(key, value)
+                    r.push(k + 1, v)?
+                    i += 1
+                }
+            } else {
+                r.h.release(r.base)
+                let v = r.folds[s].acc.load(mut r.h)
+                r.push(k + 1, v)?
+            }
+        }
+        k = std.num.max(k + 1, r.closed)
+    }
+}

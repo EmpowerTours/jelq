@@ -1,0 +1,452 @@
+/// Whole numbers of any length, as base 10^9 limbs, lowest first, with no zero limb on top (zero is
+/// the empty list). Nothing here rounds: every function is exact or reports what was left over.
+namespace jelq
+
+const BASE: u64 = 1_000_000_000
+
+const POW10: [u64; 20] = [
+    1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
+    10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000,
+    1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+]
+
+/// How many decimal digits `x` has (1 for zero).
+pub fn digits_u64(x: u64) -> u64 {
+    if x < 10 { return 1 }
+    let t = ((64 - x.leading_zeros()) * 1233) >> 12
+    if x >= POW10[t] { t + 1 } else { t }
+}
+
+pub fn mag_trim(mut r: Vec<u32>) {
+    let n = r.len()
+    while n > 0 && r[n - 1] == 0 { n -= 1 }
+    r.truncate(n)
+}
+
+pub fn mag_set(a: [u32], mut r: Vec<u32>) {
+    r.clear()
+    r.reserve(a.len())
+    for x in a { r.push(x) }
+}
+
+pub fn mag_from_u64(x: u64, mut r: Vec<u32>) {
+    r.clear()
+    let v = x
+    while v > 0 {
+        r.push((v % BASE).to_u32())
+        v = v / BASE
+    }
+}
+
+pub fn mag_digits(a: [u32]) -> u64 {
+    if a.len() == 0 { return 1 }
+    (a.len() - 1) * 9 + digits_u64(a[a.len() - 1].to_u64())
+}
+
+pub fn mag_cmp(a: [u32], b: [u32]) -> Ordering {
+    if a.len() != b.len() { return if a.len() < b.len() { .Less } else { .Greater } }
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return if a[i] < b[i] { .Less } else { .Greater } }
+    }
+    .Equal
+}
+
+pub fn mag_add(a: [u32], b: [u32], mut r: Vec<u32>) {
+    if a.len() < b.len() {
+        mag_add(b, a, mut r)
+        return
+    }
+    r.clear()
+    r.reserve(a.len() + 1)
+    let c: u32 = 0
+    for i in 0..a.len() {
+        let t = a[i] + c + (if i < b.len() { b[i] } else { 0u32 })
+        if t >= 1_000_000_000 {
+            r.push(t - 1_000_000_000)
+            c = 1
+        } else {
+            r.push(t)
+            c = 0
+        }
+    }
+    if c > 0 { r.push(c) }
+}
+
+/// a - b, where a >= b.
+pub fn mag_sub(a: [u32], b: [u32], mut r: Vec<u32>) {
+    r.clear()
+    r.reserve(a.len())
+    let c: u32 = 0
+    for i in 0..a.len() {
+        let t = (if i < b.len() { b[i] } else { 0u32 }) + c
+        if a[i] < t {
+            r.push(a[i] + 1_000_000_000 - t)
+            c = 1
+        } else {
+            r.push(a[i] - t)
+            c = 0
+        }
+    }
+    assert c == 0
+    mag_trim(mut r)
+}
+
+/// a * 10^k.
+pub fn mag_scale(a: [u32], k: u64, mut r: Vec<u32>) {
+    r.clear()
+    if a.len() == 0 { return }
+    let w = k / 9
+    let m = POW10[k % 9]
+    r.reserve(a.len() + w + 1)
+    for _i in 0..w { r.push(0) }
+    if m == 1 {
+        for x in a { r.push(x) }
+        return
+    }
+    let c: u64 = 0
+    for x in a {
+        let t = x.to_u64() * m + c
+        r.push((t % BASE).to_u32())
+        c = t / BASE
+    }
+    if c > 0 { r.push(c.to_u32()) }
+}
+
+/// r = r * m + c, in place, for m and c under 2^32.
+pub fn mag_mul_add(mut r: Vec<u32>, m: u64, add: u64) {
+    let c = add
+    for i in 0..r.len() {
+        let t = r[i].to_u64() * m + c
+        r[i] = (t % BASE).to_u32()
+        c = t / BASE
+    }
+    while c > 0 {
+        r.push((c % BASE).to_u32())
+        c = c / BASE
+    }
+}
+
+/// r = r / d in place; returns the remainder. d is under 2^32.
+pub fn mag_div_small(mut r: Vec<u32>, d: u64) -> u64 {
+    let c: u64 = 0
+    let i = r.len()
+    while i > 0 {
+        i -= 1
+        let t = c * BASE + r[i].to_u64()
+        r[i] = (t / d).to_u32()
+        c = t % d
+    }
+    mag_trim(mut r)
+    c
+}
+
+/// What a cut at 10^s leaves behind, next to half of 10^s.
+@derive(Copy, std.Eq)
+pub enum Cut {
+    Nothing
+    Below
+    Half
+    Above
+}
+
+/// q = floor(a / 10^s), and what was cut off.
+pub fn mag_cut(a: [u32], s: u64, mut q: Vec<u32>) -> Cut {
+    q.clear()
+    let w = s / 9
+    let d = POW10[s % 9]
+    if w > a.len() { return if a.len() == 0 { Cut.Nothing } else { Cut.Below } }
+    for i in w..a.len() { q.push(a[i]) }
+    let low = w
+    let rem: u64 = 0
+    let half: u64 = d / 2
+    if d == 1 {
+        if w == 0 { return Cut.Nothing }
+        low = w - 1
+        rem = a[low].to_u64()
+        half = BASE / 2
+    } else {
+        rem = mag_div_small(mut q, d)
+    }
+    if rem > half { return Cut.Above }
+    let rest = false
+    for i in 0..low { if a[i] != 0 { rest = true } }
+    if rem == half { return if rest { Cut.Above } else { Cut.Half } }
+    if rem == 0 && !rest { Cut.Nothing } else { Cut.Below }
+}
+
+const NTT_FROM: u64 = 700
+
+pub fn mag_mul(a: [u32], b: [u32], mut r: Vec<u32>) {
+    r.clear()
+    if a.len() == 0 || b.len() == 0 { return }
+    if a.len() < b.len() {
+        mag_mul(b, a, mut r)
+        return
+    }
+    for _i in 0..a.len() + b.len() { r.push(0) }
+    if b.len() < NTT_FROM {
+        mul_rows(a, b, mut r)
+    } else {
+        // A long number times a shorter one: pieces of the long one, each about as long as the short one.
+        let t: Vec<u32> = []
+        let at: u64 = 0
+        while at < a.len() {
+            let end = std.num.min(at + b.len() * 2, a.len())
+            ntt_mul(a[at..end], b, mut t)
+            add_at(mut r, t, at)
+            at = end
+        }
+    }
+    mag_trim(mut r)
+}
+
+priv fn mul_rows(a: [u32], b: [u32], mut r: Vec<u32>) {
+    for j in 0..b.len() {
+        let m = b[j].to_u64()
+        if m != 0 {
+            let c: u64 = 0
+            let out = r.slice_mut(j, j + a.len() + 1)
+            for i in 0..a.len() {
+                let t = a[i].to_u64() * m + out[i].to_u64() + c
+                c = t / BASE
+                out[i] = (t - c * BASE).to_u32()
+            }
+            out[a.len()] = c.to_u32()
+        }
+    }
+}
+
+/// r += t * BASE^at; r has room.
+priv fn add_at(mut r: Vec<u32>, t: [u32], at: u64) {
+    let c: u32 = 0
+    let i: u64 = 0
+    while i < t.len() || c > 0 {
+        if at + i >= r.len() {
+            assert c == 0 && (i >= t.len() || t[i] == 0)
+            return
+        }
+        let x = r[at + i] + c + (if i < t.len() { t[i] } else { 0u32 })
+        if x >= 1_000_000_000 {
+            r[at + i] = x - 1_000_000_000
+            c = 1
+        } else {
+            r[at + i] = x
+            c = 0
+        }
+        i += 1
+    }
+}
+
+const DIV_ROWS: u64 = 400
+
+/// a = b * q + r with r < b. b is not zero.
+pub fn mag_divrem(a: [u32], b: [u32], mut q: Vec<u32>, mut r: Vec<u32>) {
+    assert b.len() > 0
+    if mag_cmp(a, b) is .Less {
+        q.clear()
+        mag_set(a, mut r)
+        return
+    }
+    if b.len() == 1 {
+        mag_set(a, mut q)
+        let m = mag_div_small(mut q, b[0].to_u64())
+        r.clear()
+        if m > 0 { r.push(m.to_u32()) }
+        return
+    }
+    // Scale both so the divisor's top limb is at least half the base.
+    let f = BASE / (b[b.len() - 1].to_u64() + 1)
+    let u: Vec<u32> = []
+    let v: Vec<u32> = []
+    mag_set(a, mut u)
+    mag_set(b, mut v)
+    mag_mul_add(mut u, f, 0)
+    mag_mul_add(mut v, f, 0)
+    if b.len() < DIV_ROWS || a.len() - b.len() < DIV_ROWS {
+        div_rows(mut u, v, mut q)
+        mag_set(u, mut r)
+    } else {
+        div_long(u, v, mut q, mut r)
+    }
+    mag_trim(mut q)
+    let left = mag_div_small(mut r, f)
+    assert left == 0
+}
+
+/// Schoolbook division (Knuth's algorithm D). v's top limb is at least BASE/2 and v has two limbs or
+/// more. u becomes the remainder.
+priv fn div_rows(mut u: Vec<u32>, v: [u32], mut q: Vec<u32>) {
+    let n = v.len()
+    q.clear()
+    if u.len() < n { return }
+    u.push(0)
+    let m = u.len() - n
+    for _i in 0..m { q.push(0) }
+    let v1 = v[n - 1].to_u64()
+    let v2 = v[n - 2].to_u64()
+    let j = m
+    while j > 0 {
+        j -= 1
+        let top = u[j + n].to_u64() * BASE + u[j + n - 1].to_u64()
+        let qh = top / v1
+        let rh = top % v1
+        while qh >= BASE || qh * v2 > rh * BASE + u[j + n - 2].to_u64() {
+            qh -= 1
+            rh += v1
+            if rh >= BASE { break }
+        }
+        let borrow: u64 = 0
+        let w = u.slice_mut(j, j + n + 1)
+        for i in 0..n {
+            // need = digit to take away here; w[i] - need may go below zero, and then borrows.
+            let need = qh * v[i].to_u64() + borrow
+            let low = (need % BASE).to_u32()
+            borrow = need / BASE
+            if w[i] < low {
+                w[i] = w[i] + 1_000_000_000 - low
+                borrow += 1
+            } else {
+                w[i] = w[i] - low
+            }
+        }
+        if w[n].to_u64() < borrow {
+            // One too many: give one divisor back.
+            w[n] = (w[n].to_u64() + BASE - borrow).to_u32()
+            qh -= 1
+            let c: u32 = 0
+            for i in 0..n {
+                let t = w[i] + v[i] + c
+                if t >= 1_000_000_000 {
+                    w[i] = t - 1_000_000_000
+                    c = 1
+                } else {
+                    w[i] = t
+                    c = 0
+                }
+            }
+            w[n] = ((w[n] + c).to_u64() % BASE).to_u32()
+        } else {
+            w[n] = (w[n].to_u64() - borrow).to_u32()
+        }
+        q[j] = qh.to_u32()
+    }
+    mag_trim(mut u)
+}
+
+/// Division of long numbers by halves (Burnikel and Ziegler), so it costs a few multiplications.
+priv fn div_long(u: [u32], v: [u32], mut q: Vec<u32>, mut r: Vec<u32>) {
+    // Pad the divisor to a length that halves evenly down to DIV_ROWS.
+    let n = v.len()
+    let parts: u64 = 1
+    while parts * DIV_ROWS < n { parts *= 2 }
+    let size = ((n + parts - 1) / parts) * parts
+    let pad = size - n
+    let vv: Vec<u32> = []
+    let uu: Vec<u32> = []
+    for _i in 0..pad {
+        vv.push(0)
+        uu.push(0)
+    }
+    for x in v { vv.push(x) }
+    for x in u { uu.push(x) }
+    let blocks = uu.len() / size + 1
+    q.clear()
+    for _i in 0..blocks * size { q.push(0) }
+    let rem: Vec<u32> = []
+    let k = blocks
+    while k > 0 {
+        k -= 1
+        // cur = rem * BASE^size + block k
+        let from = k * size
+        let to = std.num.min(from + size, uu.len())
+        let cur: Vec<u32> = []
+        if from < to { for i in from..to { cur.push(uu[i]) } }
+        if rem.len() > 0 {
+            while cur.len() < size { cur.push(0) }
+            for x in rem { cur.push(x) }
+        }
+        mag_trim(mut cur)
+        let part: Vec<u32> = []
+        div_2n(cur, vv, mut part, mut rem)
+        for i in 0..part.len() { q[from + i] = part[i] }
+    }
+    // The remainder carries the padding too.
+    r.clear()
+    for i in pad..std.num.max(rem.len(), pad) { r.push(rem[i]) }
+}
+
+/// u / v where v has n limbs with a high top limb and u < v * BASE^n.
+priv fn div_2n(u: [u32], v: [u32], mut q: Vec<u32>, mut r: Vec<u32>) {
+    let n = v.len()
+    if n % 2 == 1 || n <= DIV_ROWS || u.len() < n {
+        mag_set(u, mut r)
+        mag_trim(mut r)
+        if r.len() < n { q.clear() } else { div_rows(mut r, v, mut q) }
+        mag_trim(mut q)
+        return
+    }
+    let h = n / 2
+    let hi: Vec<u32> = []
+    for i in std.num.min(h, u.len())..u.len() { hi.push(u[i]) }
+    let q1: Vec<u32> = []
+    let r1: Vec<u32> = []
+    div_3h(hi, v, h, mut q1, mut r1)
+    let lo: Vec<u32> = []
+    for i in 0..h { lo.push(u[i]) }
+    for x in r1 { lo.push(x) }
+    mag_trim(mut lo)
+    let q2: Vec<u32> = []
+    div_3h(lo, v, h, mut q2, mut r)
+    q.clear()
+    for x in q2 { q.push(x) }
+    while q.len() < h { q.push(0) }
+    for x in q1 { q.push(x) }
+    mag_trim(mut q)
+}
+
+/// u / v where v has 2h limbs and the quotient has at most h.
+priv fn div_3h(u: [u32], v: [u32], h: u64, mut q: Vec<u32>, mut r: Vec<u32>) {
+    let top: Vec<u32> = []
+    for i in std.num.min(h, u.len())..u.len() { top.push(u[i]) }
+    let v1 = v[h..v.len()]
+    let v0: Vec<u32> = []
+    for i in 0..h { v0.push(v[i]) }
+    mag_trim(mut v0)
+    let rr: Vec<u32> = []
+    // Is the top part of u (above its lower h limbs) at least v1 * BASE^h?
+    let over: Vec<u32> = []
+    for i in std.num.min(h, top.len())..top.len() { over.push(top[i]) }
+    if mag_cmp(over, v1) is .Less {
+        div_2n(top, v1, mut q, mut rr)
+    } else {
+        // Quotient digit is at most BASE^h - 1; the rest is top - (BASE^h - 1) * v1.
+        q.clear()
+        for _i in 0..h { q.push(999_999_999) }
+        let big: Vec<u32> = []
+        for _i in 0..h { big.push(0) }
+        for x in v1 { big.push(x) }
+        let t: Vec<u32> = []
+        mag_sub(big, v1, mut t)
+        mag_sub(top, t, mut rr)
+    }
+    let d: Vec<u32> = []
+    mag_mul(q, v0, mut d)
+    let whole: Vec<u32> = []
+    for i in 0..h { whole.push(if i < u.len() { u[i] } else { 0u32 }) }
+    for x in rr { whole.push(x) }
+    mag_trim(mut whole)
+    while mag_cmp(whole, d) is .Less {
+        let t: Vec<u32> = []
+        mag_add(whole, v, mut t)
+        mag_trim(mut t)
+        whole = move t
+        let one: [u32; 1] = [1]
+        let p: Vec<u32> = []
+        mag_sub(q, one, mut p)
+        q = move p
+    }
+    mag_sub(whole, d, mut r)
+}

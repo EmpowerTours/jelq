@@ -1,0 +1,422 @@
+/// JSON in and out. Accepts exactly what Python's json module accepts in its strict mode, and explains
+/// a refusal in the same words and at the same place.
+namespace jelq
+
+/// Arrays and objects may be nested this deep in the input.
+const MAX_INPUT_DEPTH: u64 = 9_994
+
+/// Values nested deeper than this can't be written, compared or grouped by.
+pub const MAX_DEPTH: u64 = 996
+
+priv fn Heap.refuse(mut h: Heap, what: str, line: [u8], at: u64) -> Bad {
+    let pos = char_count(line[0..at])
+    h.stop("invalid input: $what: line 1 column ${pos + 1} (char $pos)")
+}
+
+@inline
+priv fn skip_ws(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') { i += 1 }
+    i
+}
+
+priv fn starts_at(s: [u8], i: u64, word: str) -> bool { i + word.len() <= s.len() && std.bytes.eq(s[i..i + word.len()], word) }
+
+@derive(Copy)
+struct Got {
+    v: Val
+    end: u64
+}
+
+/// The value of one JSON text. `base` is where the same text lies in h.bytes, so that plain strings
+/// need no copying.
+pub fn Heap.decode(mut h: Heap, s: [u8], base: u64) -> Val fails { Bad } {
+    h.tmp.clear()
+    h.frames.clear()
+    let i = skip_ws(s, 0)
+    let v = NULL
+    while true {
+        // A value starts at i.
+        if i >= s.len() { fail h.refuse("Expecting value", s, i) }
+        let b = s[i]
+        let whole = true
+        if b == '"' {
+            let g = h.string_at(s, i, base)?
+            v = g.v
+            i = g.end
+        } else if b == '{' || b == '[' {
+            if h.frames.len() >= MAX_INPUT_DEPTH { fail h.stop("input nested too deeply") }
+            i = skip_ws(s, i + 1)
+            let close: u8 = if b == '{' { '}' } else { ']' }
+            if i < s.len() && s[i] == close {
+                i += 1
+                v = Val { a: 0, e: 0, n: 0, kind: if b == '{' { Kind.Obj } else { Kind.Arr }, neg: false }
+            } else {
+                h.frames.push(Frame { obj: b == '{', from: h.tmp.len() })
+                if b == '{' { i = h.key_at(s, i, base)? }
+                whole = false
+            }
+        } else if b == 't' && starts_at(s, i, "true") {
+            v = boolean(true)
+            i += 4
+        } else if b == 'f' && starts_at(s, i, "false") {
+            v = boolean(false)
+            i += 5
+        } else if b == 'n' && starts_at(s, i, "null") {
+            v = NULL
+            i += 4
+        } else {
+            let end = number_end(s, i)
+            if end == i {
+                let word = if starts_at(s, i, "NaN") { "NaN" } else if starts_at(s, i, "Infinity") { "Infinity" } else if starts_at(s, i, "-Infinity") { "-Infinity" } else { "" }
+                if word.len() > 0 { fail h.stop("$word in input (Jelq numbers are exact decimals; NaN/Infinity have no value)") }
+                fail h.refuse("Expecting value", s, i)
+            }
+            v = h.parse_num(s[i..end])?
+            i = end
+        }
+        // Put it where it belongs, closing what it completes.
+        while whole {
+            i = skip_ws(s, i)
+            let depth = h.frames.len()
+            if depth == 0 {
+                if i < s.len() { fail h.refuse("Extra data", s, i) }
+                return v
+            }
+            h.tmp.push(v)
+            let obj = h.frames[depth - 1].obj
+            let close: u8 = if obj { '}' } else { ']' }
+            if i < s.len() && s[i] == close {
+                let from = h.frames[depth - 1].from
+                h.frames.truncate(depth - 1)
+                if obj { h.last_wins(from) }
+                v = h.close(if obj { Kind.Obj } else { Kind.Arr }, from)
+                i += 1
+                continue
+            }
+            if i >= s.len() || s[i] != ',' { fail h.refuse("Expecting ',' delimiter", s, i) }
+            let comma = i
+            i = skip_ws(s, i + 1)
+            if i < s.len() && s[i] == close {
+                fail h.refuse(if obj { "Illegal trailing comma before end of object" } else { "Illegal trailing comma before end of array" }, s, comma)
+            }
+            if obj { i = h.key_at(s, i, base)? }
+            whole = false
+        }
+    }
+    v
+}
+
+/// Reads `"key" :` at i, leaves the key on h.tmp, and returns where the value starts.
+priv fn Heap.key_at(mut h: Heap, s: [u8], from: u64, base: u64) -> u64 fails { Bad } {
+    if from >= s.len() || s[from] != '"' { fail h.refuse("Expecting property name enclosed in double quotes", s, from) }
+    let g = h.string_at(s, from, base)?
+    h.tmp.push(g.v)
+    let i = skip_ws(s, g.end)
+    if i >= s.len() || s[i] != ':' { fail h.refuse("Expecting ':' delimiter", s, i) }
+    skip_ws(s, i + 1)
+}
+
+/// The end of the number at i, or i if there is none.
+priv fn number_end(s: [u8], from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    if i < n && s[i] == '-' { i += 1 }
+    if i >= n || !is_digit(s[i]) { return from }
+    if s[i] == '0' { i += 1 } else { while i < n && is_digit(s[i]) { i += 1 } }
+    if i + 1 < n && s[i] == '.' && is_digit(s[i + 1]) {
+        i += 2
+        while i < n && is_digit(s[i]) { i += 1 }
+    }
+    if i < n && (s[i] == 'e' || s[i] == 'E') {
+        let k = i + 1
+        if k < n && (s[k] == '+' || s[k] == '-') { k += 1 }
+        if k < n && is_digit(s[k]) {
+            while k < n && is_digit(s[k]) { k += 1 }
+            i = k
+        }
+    }
+    i
+}
+
+/// The string whose opening quote is at `open`.
+priv fn Heap.string_at(mut h: Heap, s: [u8], open: u64, base: u64) -> Got fails { Bad } {
+    let n = s.len()
+    let i = open + 1
+    while i < n && s[i] != '"' && s[i] != '\\' && s[i] >= 0x20 { i += 1 }
+    if i < n && s[i] == '"' { return Got { v: str_at(base + open + 1, i - open - 1), end: i + 1 } }
+    // Something to decode: the string gets a copy of its own.
+    let at = h.bytes.len()
+    h.bytes.push_bytes(s[open + 1..i])
+    while true {
+        let from = i
+        while i < n && s[i] != '"' && s[i] != '\\' && s[i] >= 0x20 { i += 1 }
+        h.bytes.push_bytes(s[from..i])
+        if i >= n { fail h.refuse("Unterminated string starting at", s, open) }
+        if s[i] == '"' { break }
+        if s[i] < 0x20 { fail h.refuse("Invalid control character at", s, i) }
+        if i + 1 >= n { fail h.refuse("Unterminated string starting at", s, open) }
+        let c = s[i + 1]
+        if c == 'u' {
+            let u = i + 1
+            if u + 5 > n { fail h.refuse("Invalid \\uXXXX escape", s, u) }
+            let x = four_hex(s, u + 1)
+            if x > 0xffff { fail h.refuse("Invalid \\uXXXX escape", s, u) }
+            i = u + 5
+            if x >= 0xd800 && x < 0xdc00 && i + 6 < n && s[i] == '\\' && s[i + 1] == 'u' {
+                let y = four_hex(s, i + 2)
+                if y > 0xffff { fail h.refuse("Invalid \\uXXXX escape", s, i + 1) }
+                if y >= 0xdc00 && y < 0xe000 {
+                    x = 0x10000 + ((x - 0xd800) << 10) + (y - 0xdc00)
+                    i += 6
+                }
+            }
+            push_char(mut h.bytes, x)
+            continue
+        }
+        let plain: u8 = match c {
+            '"' | '\\' | '/' => c
+            'b' => 8
+            'f' => 12
+            'n' => '\n'
+            'r' => '\r'
+            't' => '\t'
+            _ => 0
+        }
+        if plain == 0 { fail h.refuse("Invalid \\escape", s, i) }
+        h.bytes.push_byte(plain)
+        i += 2
+    }
+    Got { v: str_at(at, h.bytes.len() - at), end: i + 1 }
+}
+
+/// Four hex digits, or 0x10000 if they are not.
+priv fn four_hex(s: [u8], at: u64) -> u32 {
+    let x: u32 = 0
+    for k in 0..4 {
+        match hex_value(s[at + k]) {
+            .Some(d) => x = x * 16 + d.to_u32()
+            .None => return 0x10000
+        }
+    }
+    x
+}
+
+@inline
+pub fn Heap.same_text(h: Heap, a: Val, b: Val) -> bool { a.e == b.e && (a.a == b.a || std.bytes.eq(h.text(a), h.text(b))) }
+
+/// The pairs at vals[from..], by key, and in order where keys are equal.
+priv fn by_key(bytes: [u8], vals: [Val], from: u64, pairs: u64) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(pairs)
+    for i in 0..pairs { order.push(i) }
+    order.sort_by { x, y =>
+        let a = vals[from + 2 * x]
+        let b = vals[from + 2 * y]
+        let c = std.bytes.cmp(bytes[a.a..a.a + a.e.to_u64()], bytes[b.a..b.a + b.e.to_u64()])
+        if c is .Equal { x.cmp(y) } else { c }
+    }
+    order
+}
+
+/// Up to this many pairs, keys are looked for one by one.
+const FEW: u64 = 12
+
+/// Of pairs with one key in h.tmp[from..], keeps the first place and the last value.
+priv fn Heap.last_wins(mut h: Heap, from: u64) {
+    let pairs = (h.tmp.len() - from) / 2
+    let twice = false
+    if pairs <= FEW {
+        for i in 1..std.num.max(pairs, 1) {
+            let k = h.tmp[from + 2 * i]
+            for j in 0..i { if h.same_text(k, h.tmp[from + 2 * j]) { twice = true } }
+        }
+    } else {
+        let order = by_key(h.bytes, h.tmp, from, pairs)
+        for i in 1..pairs { if h.same_text(h.tmp[from + 2 * order[i - 1]], h.tmp[from + 2 * order[i]]) { twice = true } }
+    }
+    if !twice { return }
+    let order = by_key(h.bytes, h.tmp, from, pairs)
+    let drop: Vec<bool> = Vec.filled(pairs, false)
+    let i: u64 = 0
+    while i < pairs {
+        let j = i
+        while j + 1 < pairs && h.same_text(h.tmp[from + 2 * order[i]], h.tmp[from + 2 * order[j + 1]]) {
+            j += 1
+            drop[order[j]] = true
+        }
+        h.tmp[from + 2 * order[i] + 1] = h.tmp[from + 2 * order[j] + 1]
+        i = j + 1
+    }
+    let to = from
+    for p in 0..pairs {
+        if !drop[p] {
+            h.tmp[to] = h.tmp[from + 2 * p]
+            h.tmp[to + 1] = h.tmp[from + 2 * p + 1]
+            to += 2
+        }
+    }
+    h.tmp.truncate(to)
+}
+
+/// The value under a key, if the object has it.
+pub fn Heap.field(h: Heap, o: Val, key: Val) -> Option<Val> {
+    let i = o.a
+    let end = o.a + o.e.to_u64() * 2
+    while i < end {
+        let k = h.vals[i]
+        if k.e == key.e && std.bytes.eq(h.text(k), h.text(key)) { return .Some(h.vals[i + 1]) }
+        i += 2
+    }
+    .None
+}
+
+/// Equal in the sense of ==: numbers by value, objects whatever their order.
+pub fn Heap.same(mut h: Heap, a: Val, b: Val, depth: u64) -> bool fails { Bad } {
+    if a.kind != b.kind { return false }
+    match a.kind {
+        .Null => true
+        .Bool => a.a == b.a
+        .Num => h.cmp(a, b) is .Equal
+        .Str => h.same_text(a, b)
+        .Arr => {
+            if a.e != b.e { return false }
+            if depth >= MAX_DEPTH { fail h.stop("value nested too deeply") }
+            for i in 0..a.e.to_u64() { if !h.same(h.vals[a.a + i], h.vals[b.a + i], depth + 1)? { return false } }
+            true
+        }
+        .Obj => {
+            if a.e != b.e { return false }
+            if depth >= MAX_DEPTH { fail h.stop("value nested too deeply") }
+            let pairs = a.e.to_u64()
+            if pairs <= FEW {
+                for i in 0..pairs { if h.field(b, h.vals[a.a + 2 * i]).is_none() { return false } }
+                for i in 0..pairs {
+                    let y = h.field(b, h.vals[a.a + 2 * i]) ?? NULL
+                    if !h.same(h.vals[a.a + 2 * i + 1], y, depth + 1)? { return false }
+                }
+                return true
+            }
+            let x = by_key(h.bytes, h.vals, a.a, pairs)
+            let y = by_key(h.bytes, h.vals, b.a, pairs)
+            for i in 0..pairs { if !h.same_text(h.vals[a.a + 2 * x[i]], h.vals[b.a + 2 * y[i]]) { return false } }
+            for i in 0..pairs {
+                if !h.same(h.vals[a.a + 2 * x[i] + 1], h.vals[b.a + 2 * y[i] + 1], depth + 1)? { return false }
+            }
+            true
+        }
+    }
+}
+
+/// Appends to h.canon bytes that are the same for two values exactly when they are equal.
+pub fn Heap.push_canon(mut h: Heap, v: Val, depth: u64) fails { Bad } {
+    match v.kind {
+        .Null => h.canon.push_byte('n')
+        .Bool => h.canon.push_byte(if v.a == 1 { 't' } else { 'f' })
+        .Num => {
+            let x = h.stripped(v)
+            h.canon.push_byte(if x.neg { '-' } else { '+' })
+            h.canon.push_u64_le(x.e.to_u64())
+            h.canon.push_byte(if x.n == 0 { 'i' } else { 'b' })
+            if x.n == 0 {
+                h.canon.push_u64_le(x.a)
+            } else {
+                h.canon.push_u32_le(x.n)
+                for i in x.a..x.a + x.n.to_u64() { h.canon.push_u32_le(h.limbs[i]) }
+            }
+        }
+        .Str => {
+            h.canon.push_byte('s')
+            h.canon.push_u64_le(v.e.to_u64())
+            h.canon.push_bytes(h.bytes.view_range(v.a, v.a + v.e.to_u64()))
+        }
+        .Arr => {
+            if depth >= MAX_DEPTH { fail h.stop("value nested too deeply") }
+            h.canon.push_byte('a')
+            h.canon.push_u64_le(v.e.to_u64())
+            for i in 0..v.e.to_u64() { h.push_canon(h.vals[v.a + i], depth + 1)? }
+        }
+        .Obj => {
+            if depth >= MAX_DEPTH { fail h.stop("value nested too deeply") }
+            h.canon.push_byte('o')
+            h.canon.push_u64_le(v.e.to_u64())
+            let order = by_key(h.bytes, h.vals, v.a, v.e.to_u64())
+            for i in order {
+                h.push_canon(h.vals[v.a + 2 * i], depth + 1)?
+                h.push_canon(h.vals[v.a + 2 * i + 1], depth + 1)?
+            }
+        }
+    }
+}
+
+pub fn push_json_text(s: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        if b >= 0x20 && b != '"' && b != '\\' && b != 0xed {
+            i += 1
+            continue
+        }
+        if b == 0xed && s[i + 1] < 0xa0 {
+            i += 3
+            continue
+        }
+        out.push_bytes(s[from..i])
+        if b == 0xed {
+            out.push_str("\\u")
+            push_hex(mut out, char_at(s, i).c, 4)
+            i += 3
+        } else {
+            match b {
+                '"' => out.push_str("\\\"")
+                '\\' => out.push_str("\\\\")
+                '\n' => out.push_str("\\n")
+                '\r' => out.push_str("\\r")
+                '\t' => out.push_str("\\t")
+                8 => out.push_str("\\b")
+                12 => out.push_str("\\f")
+                _ => {
+                    out.push_str("\\u")
+                    push_hex(mut out, b.to_u32(), 4)
+                }
+            }
+            i += 1
+        }
+        from = i
+    }
+    out.push_bytes(s[from..s.len()])
+    out.push_byte('"')
+}
+
+/// One compact JSON text.
+pub fn Heap.encode(mut h: Heap, v: Val, mut out: std.bytes.Bytes, depth: u64) fails { Bad } {
+    if depth > MAX_DEPTH { fail h.stop("output nested too deeply") }
+    match v.kind {
+        .Null => out.push_str("null")
+        .Bool => out.push_str(if v.a == 1 { "true" } else { "false" })
+        .Num => {
+            h.writable(v)?
+            push_num(h.limbs, mut h.dig, v, mut out)
+        }
+        .Str => push_json_text(h.text(v), mut out)
+        .Arr => {
+            out.push_byte('[')
+            for i in 0..v.e.to_u64() {
+                if i > 0 { out.push_byte(',') }
+                h.encode(h.vals[v.a + i], mut out, depth + 1)?
+            }
+            out.push_byte(']')
+        }
+        .Obj => {
+            out.push_byte('{')
+            for i in 0..v.e.to_u64() {
+                if i > 0 { out.push_byte(',') }
+                push_json_text(h.text(h.vals[v.a + 2 * i]), mut out)
+                out.push_byte(':')
+                h.encode(h.vals[v.a + 2 * i + 1], mut out, depth + 1)?
+            }
+            out.push_byte('}')
+        }
+    }
+}

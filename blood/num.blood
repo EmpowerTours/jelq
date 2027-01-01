@@ -1,0 +1,660 @@
+/// Jelq numbers: exact decimals, sign * m * 10^e, with the scale kept as written. The results, scales
+/// included, follow Python's decimal module run with unlimited precision, as jelq.py does.
+namespace jelq
+
+/// Numbers below this are held inside the Val.
+const SMALL: u64 = 1_000_000_000_000_000_000
+
+/// A number longer than this many digits is refused as "out of memory", before any work is done on it.
+const MAX_DIGITS: u64 = 4_000_000_000
+
+/// Exponent notation may not exceed this magnitude (numbers written out in full have no limit).
+pub const MAX_EXPONENT: i64 = 10_000
+
+pub fn small(neg: bool, m: u64, e: i64) -> Val { Val { a: m, e, n: 0, kind: .Num, neg: neg && m > 0 } }
+
+pub fn integer(n: u64) -> Val { small(false, n, 0) }
+
+/// The number whose limbs are in h.r.
+priv fn Heap.made(mut h: Heap, neg: bool, e: i64) -> Val {
+    let n = h.r.len()
+    if n == 0 { return small(false, 0, e) }
+    if n == 1 { return small(neg, h.r[0].to_u64(), e) }
+    if n == 2 { return small(neg, h.r[1].to_u64() * BASE + h.r[0].to_u64(), e) }
+    let at = h.limbs.len()
+    h.limbs.append_copy(h.r)
+    Val { a: at, e, n: n.to_u32(), kind: .Num, neg }
+}
+
+priv fn Heap.made_u64(mut h: Heap, neg: bool, m: u64, e: i64) -> Val {
+    if m < SMALL { return small(neg, m, e) }
+    mag_from_u64(m, mut h.r)
+    h.made(neg, e)
+}
+
+priv fn Heap.room(mut h: Heap, digits: u64) fails { Bad } {
+    if digits > MAX_DIGITS {
+        h.oom = true
+        fail Bad {}
+    }
+}
+
+/// Repeated squaring or shifting can drive an exponent past any use; it stops here, as in Python's decimal.
+const LAST_EXPONENT: i64 = 900_000_000_000_000_000
+
+priv fn Heap.sane(mut h: Heap, v: Val) -> Val fails { Bad } {
+    if v.e > LAST_EXPONENT || v.e < -LAST_EXPONENT { fail h.stop("internal exactness check failed: exponent out of range") }
+    v
+}
+
+priv fn big(limbs: [u32], v: Val) -> [u32] { limbs[v.a..v.a + v.n.to_u64()] }
+
+/// out = the whole number m of v, times 10^k.
+priv fn load(limbs: [u32], v: Val, k: u64, mut out: Vec<u32>) {
+    if v.n > 0 {
+        if k == 0 { mag_set(big(limbs, v), mut out) } else { mag_scale(big(limbs, v), k, mut out) }
+        return
+    }
+    if k == 0 {
+        mag_from_u64(v.a, mut out)
+        return
+    }
+    let two: [u32; 2] = [(v.a % BASE).to_u32(), (v.a / BASE).to_u32()]
+    let n: u64 = if two[1] > 0 { 2 } else if two[0] > 0 { 1 } else { 0 }
+    mag_scale(two[0..n], k, mut out)
+}
+
+pub fn is_zero(v: Val) -> bool { v.n == 0 && v.a == 0 }
+
+/// How many digits m has (1 for zero).
+pub fn Heap.digit_count(h: Heap, v: Val) -> u64 { if v.n == 0 { digits_u64(v.a) } else { mag_digits(big(h.limbs, v)) } }
+
+/// The exponent of the leading digit.
+pub fn Heap.adjusted(h: Heap, v: Val) -> i64 { v.e + h.digit_count(v).to_i64() - 1 }
+
+/// m * 10^k if that is still small.
+@inline
+priv fn lift(m: u64, k: i64) -> Option<u64> {
+    if k > 18 { return if m == 0 { .Some(0) } else { .None } }
+    let p = POW10[k.to_u64()]
+    if m.mul_hi(p) != 0 { return .None }
+    let x = m.wrapping_mul(p)
+    if x < SMALL { .Some(x) } else { .None }
+}
+
+/// The digits needed to bring v down to exponent e.
+priv fn Heap.stretch(mut h: Heap, v: Val, e: i64) -> u64 fails { Bad } {
+    if is_zero(v) { return 0 }
+    let k = (v.e - e).to_u64()
+    h.room(k + h.digit_count(v))?
+    k
+}
+
+pub fn Heap.add(mut h: Heap, a: Val, b: Val) -> Val fails { Bad } {
+    let e = if a.e < b.e { a.e } else { b.e }
+    if a.n == 0 && b.n == 0 {
+        if lift(a.a, a.e - e) is .Some(x) && lift(b.a, b.e - e) is .Some(y) {
+            if a.neg == b.neg { return h.made_u64(a.neg, x + y, e) }
+            return if x >= y { small(a.neg, x - y, e) } else { small(b.neg, y - x, e) }
+        }
+    }
+    let ka = h.stretch(a, e)?
+    let kb = h.stretch(b, e)?
+    load(h.limbs, a, ka, mut h.s1)
+    load(h.limbs, b, kb, mut h.s2)
+    if a.neg == b.neg {
+        mag_add(h.s1, h.s2, mut h.r)
+        return h.made(a.neg, e)
+    }
+    if mag_cmp(h.s1, h.s2) is .Less {
+        mag_sub(h.s2, h.s1, mut h.r)
+        return h.made(b.neg, e)
+    }
+    mag_sub(h.s1, h.s2, mut h.r)
+    h.made(a.neg, e)
+}
+
+pub fn negated(v: Val) -> Val {
+    let r = v
+    r.neg = !v.neg && !is_zero(v)
+    r
+}
+
+pub fn magnitude(v: Val) -> Val {
+    let r = v
+    r.neg = false
+    r
+}
+
+pub fn Heap.sub(mut h: Heap, a: Val, b: Val) -> Val fails { Bad } { h.add(a, negated(b))? }
+
+pub fn Heap.mul(mut h: Heap, a: Val, b: Val) -> Val fails { Bad } {
+    let e = h.sane(small(false, 0, a.e + b.e))?.e
+    let neg = a.neg != b.neg
+    if a.n == 0 && b.n == 0 && a.a.mul_hi(b.a) == 0 { return h.made_u64(neg, a.a.wrapping_mul(b.a), e) }
+    if is_zero(a) || is_zero(b) { return small(false, 0, e) }
+    let digits = h.digit_count(a) + h.digit_count(b)
+    h.room(digits)?
+    load(h.limbs, a, 0, mut h.s1)
+    load(h.limbs, b, 0, mut h.s2)
+    mag_mul(h.s1, h.s2, mut h.r)
+    h.made(neg, e)
+}
+
+pub fn Heap.cmp(mut h: Heap, a: Val, b: Val) -> Ordering {
+    if a.n == 0 && b.n == 0 && a.e == b.e && a.neg == b.neg {
+        if a.a == b.a { return .Equal }
+        return if (a.a < b.a) != a.neg { .Less } else { .Greater }
+    }
+    let za = is_zero(a)
+    let zb = is_zero(b)
+    if za && zb { return .Equal }
+    if za { return if b.neg { .Greater } else { .Less } }
+    if zb { return if a.neg { .Less } else { .Greater } }
+    if a.neg != b.neg { return if a.neg { .Less } else { .Greater } }
+    let less: Ordering = if a.neg { .Greater } else { .Less }
+    let more: Ordering = if a.neg { .Less } else { .Greater }
+    let x = h.adjusted(a)
+    let y = h.adjusted(b)
+    if x != y { return if x < y { less } else { more } }
+    // Same leading place: bringing both to one exponent makes neither longer than the other one is.
+    let e = if a.e < b.e { a.e } else { b.e }
+    load(h.limbs, a, (a.e - e).to_u64(), mut h.s1)
+    load(h.limbs, b, (b.e - e).to_u64(), mut h.s2)
+    match mag_cmp(h.s1, h.s2) {
+        .Less => less
+        .Greater => more
+        .Equal => .Equal
+    }
+}
+
+/// v written with exponent e, which is at most v.e.
+priv fn Heap.rescaled(mut h: Heap, v: Val, e: i64) -> Val fails { Bad } {
+    if v.e == e { return v }
+    if v.n == 0 && lift(v.a, v.e - e) is .Some(x) { return small(v.neg, x, e) }
+    let k = h.stretch(v, e)?
+    load(h.limbs, v, k, mut h.r)
+    h.made(v.neg, e)
+}
+
+/// The quotient cut toward zero, a whole number, and the rest, which has a's sign. b is not zero.
+priv fn Heap.divmod(mut h: Heap, a: Val, b: Val) -> (Val, Val) fails { Bad } {
+    let e = if a.e < b.e { a.e } else { b.e }
+    if is_zero(a) { return (ZERO, small(false, 0, e)) }
+    if h.adjusted(a) < h.adjusted(b) { return (ZERO, h.rescaled(a, e)?) }
+    let neg = a.neg != b.neg
+    if a.n == 0 && b.n == 0 {
+        if lift(a.a, a.e - e) is .Some(x) && lift(b.a, b.e - e) is .Some(y) {
+            return (small(neg, x / y, 0), small(a.neg, x % y, e))
+        }
+    }
+    let ka = h.stretch(a, e)?
+    let kb = h.stretch(b, e)?
+    load(h.limbs, a, ka, mut h.s1)
+    load(h.limbs, b, kb, mut h.s2)
+    mag_divrem(h.s1, h.s2, mut h.r, mut h.q)
+    let q = h.made(neg, 0)
+    std.mem.swap(mut h.r, mut h.q)
+    (q, h.made(a.neg, e))
+}
+
+/// a = b * q + r, with r taking the sign of b.
+pub fn Heap.floor_divmod(mut h: Heap, a: Val, b: Val) -> (Val, Val) fails { Bad } {
+    if is_zero(b) { fail h.stop("division by zero") }
+    let (q, r) = h.divmod(a, b)?
+    if !is_zero(r) && r.neg != b.neg { return (h.add(q, small(true, 1, 0))?, h.add(r, b)?) }
+    (q, r)
+}
+
+/// a / b exactly, or an error when the quotient has no finite decimal form.
+pub fn Heap.exact_div(mut h: Heap, a: Val, b: Val) -> Val fails { Bad } {
+    if is_zero(b) { fail h.stop("division by zero") }
+    let e = h.sane(small(false, 0, a.e - b.e))?.e
+    let neg = a.neg != b.neg
+    if is_zero(a) { return small(false, 0, e) }
+    if a.n == 0 && b.n == 0 {
+        // Long division. A finite quotient needs at most log2(b) < 60 more places.
+        let q = a.a / b.a
+        let r = a.a % b.a
+        let k: i64 = 0
+        while r > 0 && k < 60 && q < SMALL / 10 {
+            r = r * 10
+            q = q * 10 + r / b.a
+            r = r % b.a
+            k += 1
+        }
+        if r == 0 { return small(neg, q, e - k) }
+    }
+    let places = h.digit_count(b) * 4 + 1
+    h.room(h.digit_count(a) + places)?
+    load(h.limbs, a, places, mut h.s1)
+    load(h.limbs, b, 0, mut h.s2)
+    mag_divrem(h.s1, h.s2, mut h.r, mut h.q)
+    if h.q.len() > 0 {
+        let x = h.brief(a)
+        let y = h.brief(b)
+        fail h.stop("$x / $y has no exact decimal result (round explicitly with div(a, b, places), or use // for floor division)")
+    }
+    // Drop the zeros that were only there to make room, but no more than that.
+    let zeros = mag_zeros(h.r)
+    let drop = if zeros < places { zeros } else { places }
+    if drop > 0 {
+        let cut = mag_cut(h.r, drop, mut h.q)
+        assert cut is .Nothing
+        std.mem.swap(mut h.r, mut h.q)
+    }
+    h.made(neg, e - places.to_i64() + drop.to_i64())
+}
+
+/// How many zeros the number ends in. Not for zero itself.
+priv fn mag_zeros(a: [u32]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < a.len() && a[i] == 0 {
+        n += 9
+        i += 1
+    }
+    if i < a.len() {
+        let x = a[i]
+        while x % 10 == 0 {
+            x = x / 10
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn goes_up(cut: Cut, odd: bool) -> bool {
+    match cut {
+        .Above => true
+        .Half => odd
+        _ => false
+    }
+}
+
+/// v rounded to exponent t, half to even.
+priv fn Heap.quantized(mut h: Heap, v: Val, t: i64) -> Val fails { Bad } {
+    if v.e >= t { return h.rescaled(v, t)? }
+    let s = (t - v.e).to_u64()
+    if v.n == 0 {
+        if s > 18 { return small(false, 0, t) }
+        let p = POW10[s]
+        let q = v.a / p
+        let r = v.a % p
+        let up = r > p / 2 || (r == p / 2 && q % 2 == 1)
+        return small(v.neg, if up { q + 1 } else { q }, t)
+    }
+    let cut = mag_cut(big(h.limbs, v), s, mut h.r)
+    mag_trim(mut h.r)
+    if goes_up(cut, h.r.len() > 0 && h.r[0] % 2 == 1) { mag_mul_add(mut h.r, 1, 1) }
+    h.made(v.neg, t)
+}
+
+pub fn Heap.round(mut h: Heap, x: Val, n: Val) -> Val fails { Bad } {
+    let k = h.places(n, "round()")?
+    h.quantized(x, -k)?
+}
+
+/// a / b rounded once to n places, half to even.
+pub fn Heap.round_div(mut h: Heap, a: Val, b: Val, n: Val) -> Val fails { Bad } {
+    let k = h.places(n, "div()")?
+    if is_zero(b) { fail h.stop("division by zero") }
+    let x = a
+    x.e = a.e + k
+    x = h.sane(x)?
+    let (q, r) = h.divmod(x, b)?
+    let twice = h.add(magnitude(r), magnitude(r))?
+    let up = match h.cmp(twice, magnitude(b)) {
+        .Greater => true
+        .Equal => (if q.n == 0 { q.a % 2 == 1 } else { h.limbs[q.a] % 2 == 1 })
+        .Less => false
+    }
+    let w = if up { h.add(q, small(x.neg != b.neg, 1, 0))? } else { q }
+    w.e -= k
+    w
+}
+
+pub fn Heap.shift(mut h: Heap, x: Val, n: Val) -> Val fails { Bad } {
+    let k = h.places(n, "shift()")?
+    let r = x
+    r.e += k
+    h.sane(r)?
+}
+
+pub fn Heap.is_integral(mut h: Heap, v: Val) -> bool {
+    if v.e >= 0 || is_zero(v) { return true }
+    let p = (-v.e).to_u64()
+    if v.n == 0 { return p < 18 && v.a % POW10[p] == 0 }
+    if p >= h.digit_count(v) { return false }
+    mag_cut(big(h.limbs, v), p, mut h.r) is .Nothing
+}
+
+/// A whole number without a fraction part written out: 2.00 becomes 2.
+pub fn Heap.need_int(mut h: Heap, v: Val, what: str) -> Val fails { Bad } {
+    if !h.is_integral(v) {
+        let s = h.brief(v)
+        fail h.stop("$what expects an integer, got $s")
+    }
+    if v.e >= 0 { return v }
+    h.quantized(v, 0)?
+}
+
+/// The value of a whole number if it is under 10^18.
+pub fn Heap.as_i64(mut h: Heap, v: Val) -> Option<i64> {
+    if is_zero(v) { return .Some(0) }
+    if h.adjusted(v) > 17 || !h.is_integral(v) { return .None }
+    let m: u64 = 0
+    if v.e >= 0 {
+        m = lift(v.a, v.e) ?? 0
+    } else {
+        // Under 10^18 after the cut, so two limbs at most.
+        load(h.limbs, v, 0, mut h.s1)
+        let _cut = mag_cut(h.s1, (-v.e).to_u64(), mut h.r)
+        mag_trim(mut h.r)
+        let n = h.r.len()
+        m = (if n > 1 { h.r[1].to_u64() * BASE } else { 0u64 }) + (if n > 0 { h.r[0].to_u64() } else { 0u64 })
+    }
+    .Some(if v.neg { -m.to_i64() } else { m.to_i64() })
+}
+
+pub fn Heap.places(mut h: Heap, n: Val, what: str) -> i64 fails { Bad } {
+    let v = h.need_int(n, what)?
+    let k = h.as_i64(v) ?? std.i64.MAX
+    if k > MAX_EXPONENT || k < -MAX_EXPONENT { fail h.stop("$what: places must be within ±$MAX_EXPONENT") }
+    k
+}
+
+// -- text
+
+priv fn push_zeros(mut out: std.bytes.Bytes, n: u64) { for _i in 0..n { out.push_byte('0') } }
+
+priv fn push_limb(mut out: std.bytes.Bytes, x: u32) {
+    let d: [u8; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let v = x
+    for i in 0..9 {
+        d[8 - i] = '0' + (v % 10).to_u8()
+        v = v / 10
+    }
+    out.push_bytes(d)
+}
+
+/// The digits of m.
+priv fn push_digits(limbs: [u32], v: Val, mut out: std.bytes.Bytes) {
+    if v.n == 0 {
+        out.push_u64(v.a)
+        return
+    }
+    let m = big(limbs, v)
+    let i = m.len() - 1
+    out.push_u64(m[i].to_u64())
+    while i > 0 {
+        i -= 1
+        push_limb(mut out, m[i])
+    }
+}
+
+/// Plain decimal text, never exponent form, with the scale kept.
+pub fn push_num(limbs: [u32], mut dig: std.bytes.Bytes, v: Val, mut out: std.bytes.Bytes) {
+    if v.neg { out.push_byte('-') }
+    if v.e >= 0 {
+        push_digits(limbs, v, mut out)
+        if !is_zero(v) { push_zeros(mut out, v.e.to_u64()) }
+        return
+    }
+    let p = (-v.e).to_u64()
+    if v.n == 0 && p <= 18 {
+        let t = POW10[p]
+        out.push_u64(v.a / t)
+        out.push_byte('.')
+        let frac = v.a % t
+        push_zeros(mut out, p - digits_u64(frac))
+        out.push_u64(frac)
+        return
+    }
+    dig.clear()
+    push_digits(limbs, v, mut dig)
+    let n = dig.len()
+    if n > p {
+        out.push_bytes(dig.view_range(0, n - p))
+        out.push_byte('.')
+        out.push_bytes(dig.view_range(n - p, n))
+    } else {
+        out.push_str("0.")
+        push_zeros(mut out, p - n)
+        out.push_bytes(dig)
+    }
+}
+
+/// How long push_num's text would be; refuses what could not be written.
+pub fn Heap.writable(mut h: Heap, v: Val) fails { Bad } {
+    if v.e > 1_000_000 || v.e < -1_000_000 { if !is_zero(v) || v.e < 0 { h.room(v.e.abs().to_u64())? } }
+}
+
+pub fn Heap.add_num_text(mut h: Heap, v: Val) -> Val fails { Bad } {
+    h.writable(v)?
+    let at = h.bytes.len()
+    push_num(h.limbs, mut h.dig, v, mut h.bytes)
+    str_at(at, h.bytes.len() - at)
+}
+
+/// The number for a message: whole if short, else its two ends and its length.
+pub fn Heap.brief(mut h: Heap, v: Val) -> str {
+    h.writable(v) catch { Bad { .. } => return "a number too long to write" }
+    let t = std.bytes.Bytes.new()
+    push_num(h.limbs, mut h.dig, v, mut t)
+    let n = t.len()
+    let s: [u8] = t
+    if n <= 40 { return std.bytes.to_str(s) ?? "" }
+    let a = std.bytes.to_str(s[0..18]) ?? ""
+    let b = std.bytes.to_str(s[n - 18..n]) ?? ""
+    let digits = if v.neg { n - 1 } else { n }
+    "$a...$b ($digits digits)"
+}
+
+/// Limbs of a run of digits.
+priv fn mag_from_digits(d: [u8], mut r: Vec<u32>) {
+    r.clear()
+    r.reserve(d.len() / 9 + 1)
+    let end = d.len()
+    while end > 0 {
+        let from = if end > 9 { end - 9 } else { 0u64 }
+        let x: u32 = 0
+        for i in from..end { x = x * 10 + (d[i] - '0').to_u32() }
+        r.push(x)
+        end = from
+    }
+    mag_trim(mut r)
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The exact value of a JSON number. `s` is already known to be one.
+pub fn Heap.parse_num(mut h: Heap, s: [u8]) -> Val fails { Bad } {
+    let i: u64 = 0
+    let neg = s[0] == '-'
+    if neg { i = 1 }
+    let n = s.len()
+    let m: u64 = 0
+    let digits: u64 = 0
+    let first = i
+    while i < n && is_digit(s[i]) {
+        if digits < 18 { m = m * 10 + (s[i] - '0').to_u64() }
+        if digits > 0 || s[i] != '0' { digits += 1 }
+        i += 1
+    }
+    let whole_end = i
+    let e: i64 = 0
+    if i < n && s[i] == '.' {
+        i += 1
+        while i < n && is_digit(s[i]) {
+            if digits < 18 { m = m * 10 + (s[i] - '0').to_u64() }
+            if digits > 0 || s[i] != '0' { digits += 1 }
+            i += 1
+        }
+        e = -(i - whole_end - 1).to_i64()
+    }
+    let frac_end = i
+    if i < n {
+        // Exponent notation: "1e999999999" is short text for a number nobody could write out.
+        i += 1
+        let down = s[i] == '-'
+        if down || s[i] == '+' { i += 1 }
+        let x: i64 = 0
+        while i < n {
+            if x < 1_000_000_000_000_000 { x = x * 10 + (s[i] - '0').to_i64() }
+            i += 1
+        }
+        e += if down { -x } else { x }
+        let lead = e + (if digits > 0 { digits.to_i64() } else { 1i64 }) - 1
+        if lead > MAX_EXPONENT || lead < -MAX_EXPONENT {
+            let shown = std.bytes.to_str(s[0..std.num.min(n, 40)]) ?? ""
+            fail h.stop("number $shown exceeds the exponent-notation limit of 1e±$MAX_EXPONENT")
+        }
+    }
+    if digits <= 18 { return small(neg, m, e) }
+    h.room(digits)?
+    if frac_end == whole_end {
+        mag_from_digits(s[first..whole_end], mut h.r)
+    } else {
+        h.dig.clear()
+        h.dig.push_bytes(s[first..whole_end])
+        h.dig.push_bytes(s[whole_end + 1..frac_end])
+        mag_from_digits(h.dig, mut h.r)
+    }
+    h.made(neg, e)
+}
+
+/// The number with no trailing zeros, for grouping: 1, 1.0 and 1.00 become one.
+pub fn Heap.stripped(mut h: Heap, v: Val) -> Val {
+    if is_zero(v) { return ZERO }
+    if v.n == 0 {
+        let r = v
+        while r.a % 10 == 0 {
+            r.a = r.a / 10
+            r.e += 1
+        }
+        return r
+    }
+    let z = mag_zeros(big(h.limbs, v))
+    if z == 0 { return v }
+    let _cut = mag_cut(big(h.limbs, v), z, mut h.r)
+    mag_trim(mut h.r)
+    h.made(v.neg, v.e + z.to_i64())
+}
+
+// -- hex
+
+/// Hex digits converted at a time without splitting. 16^HEX_RUN is the smallest power used to split.
+const HEX_RUN: u64 = 448
+
+const HEX_DIGITS: [u8; 16] = b"0123456789abcdef"
+
+pub fn hex_value(c: u8) -> Option<u8> {
+    if is_digit(c) { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// 16^(HEX_RUN * 2^i) for every i that splitting `digits` hex digits can need.
+priv fn hex_powers(digits: u64) -> Vec<Vec<u32>> {
+    let all: Vec<Vec<u32>> = []
+    if digits <= HEX_RUN { return all }
+    let p: Vec<u32> = [1]
+    for _i in 0..HEX_RUN / 7 { mag_mul_add(mut p, 1 << 28, 0) }
+    let size = HEX_RUN
+    while true {
+        all.push(p.clone())
+        if size * 2 >= digits { break }
+        let t: Vec<u32> = []
+        mag_mul(p, p, mut t)
+        p = move t
+        size *= 2
+    }
+    all
+}
+
+priv fn hex_mag(d: [u8], powers: Vec<Vec<u32>>, mut r: Vec<u32>) {
+    r.clear()
+    if d.len() <= HEX_RUN {
+        let i: u64 = 0
+        while i < d.len() {
+            let end = std.num.min(i + 7, d.len())
+            let x: u64 = 0
+            let m: u64 = 1
+            while i < end {
+                x = x * 16 + (hex_value(d[i]) ?? 0).to_u64()
+                m *= 16
+                i += 1
+            }
+            mag_mul_add(mut r, m, x)
+        }
+        return
+    }
+    let level: u64 = 0
+    while (HEX_RUN << (level + 1)) < d.len() { level += 1 }
+    let cut = d.len() - (HEX_RUN << level)
+    let hi: Vec<u32> = []
+    let lo: Vec<u32> = []
+    hex_mag(d[0..cut], powers, mut hi)
+    hex_mag(d[cut..d.len()], powers, mut lo)
+    let t: Vec<u32> = []
+    mag_mul(hi, powers[level], mut t)
+    mag_add(t, lo, mut r)
+}
+
+/// The value of hex digits (without "0x").
+pub fn Heap.from_hex(mut h: Heap, d: [u8]) -> Val {
+    if d.len() <= 14 {
+        let x: u64 = 0
+        for c in d { x = x * 16 + (hex_value(c) ?? 0).to_u64() }
+        return integer(x)
+    }
+    hex_mag(d, hex_powers(d.len()), mut h.r)
+    mag_trim(mut h.r)
+    h.made(false, 0)
+}
+
+/// Writes a in hex with at least `width` digits, lowest digit first.
+priv fn hex_back(move a: Vec<u32>, powers: Vec<Vec<u32>>, width: u64, mut out: std.bytes.Bytes) {
+    let from = out.len()
+    let level: u64 = 0
+    while level < powers.len() && !(mag_cmp(a, powers[level]) is .Less) { level += 1 }
+    if level == 0 {
+        let v = move a
+        while v.len() > 0 {
+            let x = mag_div_small(mut v, 1 << 28)
+            for _i in 0..7 {
+                out.push_byte(HEX_DIGITS[x % 16])
+                x = x / 16
+            }
+        }
+        while out.len() > from && out.view_of()[out.len() - 1] == '0' { out.truncate(out.len() - 1) }
+    } else {
+        let q: Vec<u32> = []
+        let r: Vec<u32> = []
+        mag_divrem(a, powers[level - 1], mut q, mut r)
+        hex_back(move r, powers, HEX_RUN << (level - 1), mut out)
+        hex_back(move q, powers, 0, mut out)
+    }
+    while out.len() - from < width { out.push_byte('0') }
+}
+
+/// "0x..." of a whole number that is not negative.
+pub fn Heap.add_hex_text(mut h: Heap, v: Val) -> Val fails { Bad } {
+    let k = h.stretch(v, 0)?
+    let a: Vec<u32> = []
+    load(h.limbs, v, k, mut a)
+    let digits = mag_digits(a)
+    let back = std.bytes.Bytes.new()
+    hex_back(move a, hex_powers(digits), 1, mut back)
+    let at = h.bytes.len()
+    h.bytes.push_str("0x")
+    let b: [u8] = back
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        h.bytes.push_byte(b[i])
+    }
+    str_at(at, h.bytes.len() - at)
+}

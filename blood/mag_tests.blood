@@ -1,0 +1,57 @@
+namespace jelq
+
+priv fn noise(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+priv fn random_mag(mut s: u64, n: u64) -> Vec<u32> {
+    let r: Vec<u32> = []
+    for _i in 0..n {
+        let k = noise(mut s)
+        // Runs of zeros and nines are where carries go wrong.
+        r.push(if k % 7 == 0 { 0u32 } else if k % 7 == 1 { 999_999_999u32 } else { ((k >> 8) % BASE).to_u32() })
+    }
+    mag_trim(mut r)
+    r
+}
+
+test "long multiplication agrees with the schoolbook" {
+    let s: u64 = 99
+    for n in 1..6u64 {
+        let a = random_mag(mut s, n * 173)
+        let b = random_mag(mut s, 40 + n * 91)
+        let fast: Vec<u32> = []
+        ntt_mul(a, b, mut fast)
+        mag_trim(mut fast)
+        let slow: Vec<u32> = []
+        for _i in 0..a.len() + b.len() { slow.push(0) }
+        if a.len() >= b.len() { mul_rows(a, b, mut slow) } else { mul_rows(b, a, mut slow) }
+        mag_trim(mut slow)
+        assert mag_cmp(fast, slow) is .Equal
+    }
+}
+
+test "division gives back the number it started from" {
+    let s: u64 = 7
+    let sizes: [u64; 9] = [1, 2, 3, 5, 9, 40, 401, 900, 1733]
+    for n in sizes {
+        for m in sizes {
+            let a = random_mag(mut s, n + m)
+            let b = random_mag(mut s, n)
+            if b.len() > 0 {
+                let q: Vec<u32> = []
+                let r: Vec<u32> = []
+                mag_divrem(a, b, mut q, mut r)
+                assert mag_cmp(r, b) is .Less
+                let t: Vec<u32> = []
+                mag_mul(q, b, mut t)
+                let back: Vec<u32> = []
+                mag_add(t, r, mut back)
+                assert mag_cmp(back, a) is .Equal
+            }
+        }
+    }
+}

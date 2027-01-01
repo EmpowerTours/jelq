@@ -1,0 +1,516 @@
+/// Runs a pattern of test(). It tries the same choices in the same order as Python's re module. Where a
+/// plain run takes long, patterns without back-references start over and remember what has failed, so
+/// that no text can make them take time out of proportion to its length.
+namespace jelq
+
+@derive(Copy)
+enum Op {
+    Match
+    Fail
+    Char { c: u32 }
+    NotChar { c: u32 }
+    Any
+    AnyAll
+    /// fold: 0 as written, 1 whatever the case, 2 whatever the case of A to Z only.
+    Set { from: u64, count: u64, neg: bool, fold: u8, ascii: bool }
+    Place { at: At, ascii: bool }
+    /// Try x first, then y.
+    Split { x: u64, y: u64 }
+    Jump { to: u64 }
+    Mark { slot: u64 }
+    Ref { id: u64, fold: u8 }
+    /// Goes on if the group has matched, else jumps.
+    IfSet { id: u64, no: u64 }
+    /// Runs the program from the next step to its Match; then goes on at `end`.
+    Look { back: bool, neg: bool, width: u64, end: u64 }
+    Atomic { end: u64 }
+    /// A loop whose body can match nothing: remember where a round started, and stop after an empty one.
+    Round { slot: u64 }
+    Again { slot: u64, out: u64 }
+}
+
+pub struct Regex {
+    prog: Vec<Op>
+    items: Vec<Item>
+    slots: u64
+    /// Has back-references or the like, so that what failed once at a place may not fail there again.
+    refs: bool
+    from_start: bool
+}
+
+const MAX_PROG: u64 = 2_000_000
+
+const MAX_MEMO_BITS: u64 = 8_000_000_000
+
+struct Builder {
+    prog: Vec<Op>
+    items: Vec<Item>
+    slots: u64
+    refs: bool
+}
+
+priv fn fold_of(flags: u32) -> u8 { if flags & F_I == 0 { 0 } else if flags & F_A != 0 { 2 } else { 1 } }
+
+/// The other characters that count as c when case is ignored; 0 where there are fewer than three.
+priv fn others(c: u32, fold: u8) -> [u32; 3] {
+    if fold == 0 { return [0, 0, 0] }
+    if fold == 2 { return [if is_letter(c) { c ^ 32 } else { 0u32 }, 0, 0] }
+    match row_of(SAME_CASE, 4, c) {
+        .Some(k) => [SAME_CASE[k + 1], SAME_CASE[k + 2], SAME_CASE[k + 3]]
+        .None => [0, 0, 0]
+    }
+}
+
+priv fn Builder.emit(mut b: Builder, op: Op) -> u64 fails { BadPattern } {
+    if b.prog.len() >= MAX_PROG { fail BadPattern { msg: "the pattern is too large for this version" } }
+    b.prog.push(op)
+    b.prog.len() - 1
+}
+
+priv fn mix_flags(flags: u32, add: u32, del: u32) -> u32 {
+    let f = flags
+    if add & F_TYPES != 0 { f = f & ~F_TYPES }
+    (f | add) & ~del
+}
+
+priv fn Builder.build(mut b: Builder, p: RegexParser, n: u64, flags: u32) fails { BadPattern } {
+    let fold = fold_of(flags)
+    let ascii = flags & F_A != 0
+    match p.nodes[n] {
+        .Nothing => {}
+        .Never => { let _ = b.emit(Op.Fail)? }
+        .Char { c, neg } => {
+            let o = others(c, fold)
+            if o[0] != 0 {
+                b.items.push(Item.One { c })
+                let _ = b.emit(Op.Set { from: b.items.len() - 1, count: 1, neg, fold, ascii })?
+            } else {
+                let _ = b.emit(if neg { Op.NotChar { c } } else { Op.Char { c } })?
+            }
+        }
+        .Any => { let _ = b.emit(if flags & F_S != 0 { Op.AnyAll } else { Op.Any })? }
+        .Set { from, count, neg } => {
+            let at = b.items.len()
+            for i in from..from + count { b.items.push(p.items[i]) }
+            let _ = b.emit(Op.Set { from: at, count, neg, fold, ascii })?
+        }
+        .Place { at } => {
+            let multi = flags & F_M != 0
+            let real: At = match at {
+                .LineStart => if multi { At.LineStart } else { At.TextStart }
+                .End => if multi { At.LineEnd } else { At.End }
+                _ => at
+            }
+            let _ = b.emit(Op.Place { at: real, ascii })?
+        }
+        .Seq { from, count } => for i in from..from + count { b.build(p, p.kids[i], flags)? }
+        .Alt { from, count } => {
+            let jumps: Vec<u64> = []
+            for i in from..from + count {
+                if i + 1 < from + count {
+                    let s = b.emit(Op.Fail)?
+                    b.build(p, p.kids[i], flags)?
+                    jumps.push(b.emit(Op.Fail)?)
+                    b.prog[s] = Op.Split { x: s + 1, y: b.prog.len() }
+                } else {
+                    b.build(p, p.kids[i], flags)?
+                }
+            }
+            for j in jumps { b.prog[j] = Op.Jump { to: b.prog.len() } }
+        }
+        .Repeat { node, min, max, greed } => {
+            if greed is .Possessive {
+                let a = b.emit(Op.Fail)?
+                b.repeat(p, node, min, max, false, flags)?
+                let _ = b.emit(Op.Match)?
+                b.prog[a] = Op.Atomic { end: b.prog.len() }
+            } else {
+                b.repeat(p, node, min, max, greed is .Lazy, flags)?
+            }
+        }
+        .Group { id, add, del, node } => {
+            if id > 0 && b.refs { let _ = b.emit(Op.Mark { slot: id * 2 })? }
+            b.build(p, node, mix_flags(flags, add, del))?
+            if id > 0 && b.refs { let _ = b.emit(Op.Mark { slot: id * 2 + 1 })? }
+        }
+        .Atomic { node } => {
+            let a = b.emit(Op.Fail)?
+            b.build(p, node, flags)?
+            let _ = b.emit(Op.Match)?
+            b.prog[a] = Op.Atomic { end: b.prog.len() }
+        }
+        .Look { back, neg, node } => {
+            let width: u64 = 0
+            if back {
+                let w = p.width(node)
+                if w.lo > MANY { fail BadPattern { msg: "looks too much behind" } }
+                if w.lo != w.hi { fail BadPattern { msg: "look-behind requires fixed-width pattern" } }
+                width = w.lo
+            }
+            let a = b.emit(Op.Fail)?
+            b.build(p, node, flags)?
+            let _ = b.emit(Op.Match)?
+            b.prog[a] = Op.Look { back, neg, width, end: b.prog.len() }
+        }
+        .Ref { id } => { let _ = b.emit(Op.Ref { id, fold })? }
+        .Cond { id, yes, no, two } => {
+            let a = b.emit(Op.Fail)?
+            b.build(p, yes, flags)?
+            if two {
+                let j = b.emit(Op.Fail)?
+                b.prog[a] = Op.IfSet { id, no: b.prog.len() }
+                b.build(p, no, flags)?
+                b.prog[j] = Op.Jump { to: b.prog.len() }
+            } else {
+                b.prog[a] = Op.IfSet { id, no: b.prog.len() }
+            }
+        }
+    }
+}
+
+priv fn Builder.repeat(mut b: Builder, p: RegexParser, node: u64, min: u64, max: u64, lazy: bool, flags: u32) fails { BadPattern } {
+    let size0 = b.prog.len()
+    for i in 0..min {
+        b.build(p, node, flags)?
+        // A body that makes no steps makes none however often it is repeated.
+        if i == 0 && b.prog.len() == size0 { return }
+    }
+    if max == MANY {
+        let empty = b.refs && p.width(node).lo == 0
+        let slot = b.slots
+        if empty { b.slots += 1 }
+        let top = b.emit(Op.Fail)?
+        if empty { let _ = b.emit(Op.Round { slot })? }
+        b.build(p, node, flags)?
+        if empty {
+            let a = b.emit(Op.Fail)?
+            b.prog[a] = Op.Again { slot, out: a + 2 }
+        }
+        let _ = b.emit(Op.Jump { to: top })?
+        let end = b.prog.len()
+        b.prog[top] = if lazy { Op.Split { x: end, y: top + 1 } } else { Op.Split { x: top + 1, y: end } }
+        return
+    }
+    let empty = b.refs && max - min > 1 && p.width(node).lo == 0
+    let slot = b.slots
+    if empty { b.slots += 1 }
+    let tops: Vec<u64> = []
+    let rounds: Vec<u64> = []
+    for i in min..max {
+        let t = b.emit(Op.Fail)?
+        tops.push(t)
+        if empty { let _ = b.emit(Op.Round { slot })? }
+        let size = b.prog.len()
+        b.build(p, node, flags)?
+        if i == min && b.prog.len() == size { break }
+        if empty { rounds.push(b.emit(Op.Fail)?) }
+    }
+    let end = b.prog.len()
+    for t in rounds { b.prog[t] = Op.Again { slot, out: end } }
+    for t in tops { b.prog[t] = if lazy { Op.Split { x: end, y: t + 1 } } else { Op.Split { x: t + 1, y: end } } }
+}
+
+/// Compiles a pattern.
+pub fn Regex.compile(pattern: [u8]) -> Regex fails { BadPattern } {
+    let (p, root) = RegexParser.read(pattern)?
+    let refs = false
+    let atomic = false
+    let idle = false
+    for n in p.nodes {
+        match n {
+            .Ref { .. } | .Cond { .. } => refs = true
+            .Atomic { .. } => atomic = true
+            .Repeat { node, max, greed, .. } => {
+                if greed is .Possessive { atomic = true }
+                if max == MANY && p.width(node).lo == 0 { idle = true }
+            }
+            _ => {}
+        }
+    }
+    // Inside an atomic group it matters which match comes first, so a loop has to leave after a round
+    // that matched nothing, and that depends on where the round began.
+    if atomic && idle { refs = true }
+    let b = Builder { prog: [], items: [], slots: p.groups.len() * 2, refs }
+    b.build(p, root, p.flags)?
+    let _ = b.emit(Op.Match)?
+    let from_start = b.prog[0] is .Place { at: .TextStart, .. }
+    Regex { prog: move b.prog, items: move b.items, slots: b.slots, refs, from_start }
+}
+
+@derive(Copy)
+struct Back {
+    pc: u64
+    pos: u64
+    /// Above zero: not a choice, but slot `undo - 1` gets `pos` back.
+    undo: u64
+}
+
+const UNSET: u64 = 0xffff_ffff_ffff_ffff
+
+struct Run {
+    steps: u64
+    /// The plain run was too long.
+    tired: bool
+}
+
+priv fn is_class(c: u32, class: Class, ascii: bool) -> bool {
+    if c < 0x80 || ascii {
+        return match class {
+            .Digit => c >= '0' && c <= '9'
+            .Space => c == ' ' || c >= 9 && c <= 13 || !ascii && c >= 0x1c && c <= 0x1f
+            .Word => c == '_' || c >= '0' && c <= '9' || is_letter(c)
+        }
+    }
+    match class {
+        .Digit => in_ranges(DIGIT_RANGES, c)
+        .Space => in_ranges(SPACE_RANGES, c)
+        .Word => in_ranges(WORD_RANGES, c)
+    }
+}
+
+priv fn in_items(items: [Item], c: u32, ascii: bool, classes: bool) -> bool {
+    for it in items {
+        match it {
+            .One { c: x } => if x == c { return true }
+            .Range { lo, hi } => if c >= lo && c <= hi { return true }
+            .Cat { class, neg } => if classes && is_class(c, class, ascii) != neg { return true }
+        }
+    }
+    false
+}
+
+priv fn in_set(items: [Item], c: u32, fold: u8, ascii: bool) -> bool {
+    if in_items(items, c, ascii, true) { return true }
+    if fold == 0 { return false }
+    for x in others(c, fold) { if x != 0 && in_items(items, x, ascii, false) { return true } }
+    false
+}
+
+priv fn word_at(s: [u8], i: u64, ascii: bool) -> bool { i < s.len() && is_class(char_at(s, i).c, .Word, ascii) }
+
+priv fn word_before(s: [u8], i: u64, ascii: bool) -> bool { i > 0 && is_class(char_at(s, char_before(s, i)).c, .Word, ascii) }
+
+priv fn placed(at: At, s: [u8], i: u64, ascii: bool) -> bool {
+    match at {
+        .TextStart => i == 0
+        .LineStart => i == 0 || s[i - 1] == '\n'
+        .End => i == s.len() || i + 1 == s.len() && s[i] == '\n'
+        .LineEnd => i == s.len() || s[i] == '\n'
+        .TextEnd => i == s.len()
+        .Edge => s.len() > 0 && word_before(s, i, ascii) != word_at(s, i, ascii)
+        .NotEdge => s.len() > 0 && word_before(s, i, ascii) == word_at(s, i, ascii)
+    }
+}
+
+priv fn same_folded(a: u32, b: u32, fold: u8) -> bool {
+    if a == b { return true }
+    if fold == 0 { return false }
+    if fold == 2 { return is_letter(a) && a ^ 32 == b }
+    lower_one(a) == lower_one(b)
+}
+
+priv fn lower_one(c: u32) -> u32 {
+    match row_of(RE_LOWER, 2, c) {
+        .Some(k) => RE_LOWER[k + 1]
+        .None => c
+    }
+}
+
+/// Runs from step `pc0` at s[pos0]; returns where the match ends. With `seen`, a step at a place is
+/// tried once only.
+priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, mut st: Run, mut seen: Vec<u64>, memo: bool) -> Option<u64> {
+    let stack: Vec<Back> = []
+    let pc = pc0
+    let i = pos0
+    let n = s.len()
+    while true {
+        let ok = true
+        if st.steps == 0 {
+            st.tired = true
+            return .None
+        }
+        st.steps -= 1
+        match r.prog[pc] {
+            .Match => return .Some(i)
+            .Fail => ok = false
+            .Char { c } => {
+                if i < n && (if c < 0x80 { s[i].to_u32() == c } else { char_at(s, i).c == c }) {
+                    i += char_at(s, i).len
+                    pc += 1
+                } else {
+                    ok = false
+                }
+            }
+            .NotChar { c } => {
+                if i < n && char_at(s, i).c != c {
+                    i += char_at(s, i).len
+                    pc += 1
+                } else {
+                    ok = false
+                }
+            }
+            .Any => {
+                if i < n && s[i] != '\n' {
+                    i += char_at(s, i).len
+                    pc += 1
+                } else {
+                    ok = false
+                }
+            }
+            .AnyAll => {
+                if i < n {
+                    i += char_at(s, i).len
+                    pc += 1
+                } else {
+                    ok = false
+                }
+            }
+            .Set { from, count, neg, fold, ascii } => {
+                if i < n {
+                    let ch = char_at(s, i)
+                    if in_set(r.items.view_of()[from..from + count], ch.c, fold, ascii) != neg {
+                        i += ch.len
+                        pc += 1
+                    } else {
+                        ok = false
+                    }
+                } else {
+                    ok = false
+                }
+            }
+            .Place { at, ascii } => if placed(at, s, i, ascii) { pc += 1 } else { ok = false }
+            .Split { x, y } => {
+                if memo {
+                    let bit = pc * (n + 1) + i
+                    if seen[bit / 64] >> (bit % 64) & 1 == 1 {
+                        ok = false
+                    } else {
+                        seen[bit / 64] = seen[bit / 64] | (1u64 << (bit % 64))
+                    }
+                }
+                if ok {
+                    stack.push(Back { pc: y, pos: i, undo: 0 })
+                    pc = x
+                }
+            }
+            .Jump { to } => pc = to
+            .Mark { slot } | .Round { slot } => {
+                stack.push(Back { pc: 0, pos: slots[slot], undo: slot + 1 })
+                slots[slot] = i
+                pc += 1
+            }
+            .Again { slot, out } => if slots[slot] != i { pc += 1 } else { pc = out }
+            .IfSet { id, no } => pc = if slots[id * 2] != UNSET && slots[id * 2 + 1] != UNSET && slots[id * 2 + 1] >= slots[id * 2] { pc + 1 } else { no }
+            .Ref { id, fold } => {
+                let a = slots[id * 2]
+                let b = slots[id * 2 + 1]
+                if a == UNSET || b == UNSET || b < a {
+                    ok = false
+                } else {
+                    let j = i
+                    while a < b && ok {
+                        if j >= n {
+                            ok = false
+                        } else {
+                            let x = char_at(s, a)
+                            let y = char_at(s, j)
+                            if same_folded(x.c, y.c, fold) {
+                                a += x.len
+                                j += y.len
+                            } else {
+                                ok = false
+                            }
+                        }
+                    }
+                    if ok {
+                        i = j
+                        pc += 1
+                    }
+                }
+            }
+            .Look { back, neg, width, end } => {
+                let at = i
+                let room = true
+                if back {
+                    for _k in 0..width {
+                        if at == 0 {
+                            room = false
+                            break
+                        }
+                        at = char_before(s, at)
+                    }
+                }
+                let hit = false
+                if room {
+                    let old: Vec<u64> = if neg && r.refs { slots.clone() } else { [] }
+                    let fresh: Vec<u64> = if memo { Vec.filled(seen.len(), 0) } else { [] }
+                    let before: Vec<u64> = if !neg && r.refs { slots.clone() } else { [] }
+                    hit = r.run(s, pc + 1, at, mut slots, mut st, mut fresh, memo).is_some()
+                    if st.tired { return .None }
+                    if neg && r.refs { slots = move old }
+                    if !neg && r.refs { for k in 0..slots.len() { if slots[k] != before[k] { stack.push(Back { pc: 0, pos: before[k], undo: k + 1 }) } } }
+                }
+                if hit != neg { pc = end } else { ok = false }
+            }
+            .Atomic { end } => {
+                let fresh: Vec<u64> = if memo { Vec.filled(seen.len(), 0) } else { [] }
+                let before: Vec<u64> = if r.refs { slots.clone() } else { [] }
+                let got = r.run(s, pc + 1, i, mut slots, mut st, mut fresh, memo)
+                if st.tired { return .None }
+                if r.refs { for k in 0..slots.len() { if slots[k] != before[k] { stack.push(Back { pc: 0, pos: before[k], undo: k + 1 }) } } }
+                match got {
+                    .Some(e) => {
+                        i = e
+                        pc = end
+                    }
+                    .None => ok = false
+                }
+            }
+        }
+        if ok { continue }
+        // Back to the last choice, undoing what was noted since.
+        let found = false
+        while stack.len() > 0 {
+            let b = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            if b.undo > 0 {
+                slots[b.undo - 1] = b.pos
+            } else {
+                pc = b.pc
+                i = b.pos
+                found = true
+                break
+            }
+        }
+        if !found { return .None }
+    }
+    .None
+}
+
+/// Does the pattern match anywhere in s?
+pub fn Regex.search(r: Regex, s: [u8]) -> bool {
+    let slots: Vec<u64> = Vec.filled(r.slots, UNSET)
+    let none: Vec<u64> = []
+    let st = Run { steps: if r.refs { std.u64.MAX } else { (s.len() + 64) * 64 }, tired: false }
+    if r.search_with(s, mut slots, mut st, mut none, false) { return true }
+    if !st.tired { return false }
+    let again = Run { steps: std.u64.MAX, tired: false }
+    // The memory of what failed must itself fit in memory; past that it is a plain run, like Python's.
+    if r.prog.len() * (s.len() + 1) > MAX_MEMO_BITS { return r.search_with(s, mut slots, mut again, mut none, false) }
+    let seen: Vec<u64> = Vec.filled((r.prog.len() * (s.len() + 1)) / 64 + 1, 0)
+    r.search_with(s, mut slots, mut again, mut seen, true)
+}
+
+priv fn Regex.search_with(r: Regex, s: [u8], mut slots: Vec<u64>, mut st: Run, mut seen: Vec<u64>, memo: bool) -> bool {
+    let i: u64 = 0
+    while true {
+        if r.prog[0] is .Char { c } && c < 0x80 {
+            i = std.bytes.find_byte(s, i, s.len(), c.to_u8())
+            if i >= s.len() { return false }
+        }
+        if r.run(s, 0, i, mut slots, mut st, mut seen, memo).is_some() { return true }
+        if st.tired || i >= s.len() || r.from_start { return false }
+        i += char_at(s, i).len
+    }
+    false
+}
