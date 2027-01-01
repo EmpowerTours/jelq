@@ -33,6 +33,8 @@ pub struct Regex {
     prog: Vec<Op>
     items: Vec<Item>
     slots: u64
+    /// The least number of characters that a match takes.
+    least: u64
     /// Has back-references or the like, so that what failed once at a place may not fail there again.
     refs: bool
     from_start: bool
@@ -121,11 +123,11 @@ priv fn Builder.build(mut b: Builder, p: RegexParser, n: u64, flags: u32) fails 
         .Repeat { node, min, max, greed } => {
             if greed is .Possessive {
                 let a = b.emit(Op.Fail)?
-                b.repeat(p, node, min, max, false, flags)?
+                b.repeat(p, node, min, max, false, true, flags)?
                 let _ = b.emit(Op.Match)?
                 b.prog[a] = Op.Atomic { end: b.prog.len() }
             } else {
-                b.repeat(p, node, min, max, greed is .Lazy, flags)?
+                b.repeat(p, node, min, max, greed is .Lazy, false, flags)?
             }
         }
         .Group { id, add, del, node } => {
@@ -168,10 +170,36 @@ priv fn Builder.build(mut b: Builder, p: RegexParser, n: u64, flags: u32) fails 
     }
 }
 
-priv fn Builder.repeat(mut b: Builder, p: RegexParser, node: u64, min: u64, max: u64, lazy: bool, flags: u32) fails { BadPattern } {
-    let size0 = b.prog.len()
-    for i in 0..min {
+/// One round of a loop. In a possessive loop a round that is over is never taken back, so it is a group of its own.
+priv fn Builder.round(mut b: Builder, p: RegexParser, node: u64, own: bool, flags: u32) fails { BadPattern } {
+    if !own {
         b.build(p, node, flags)?
+        return
+    }
+    let a = b.emit(Op.Fail)?
+    b.build(p, node, flags)?
+    let choice = false
+    for i in a + 1..b.prog.len() { if b.prog[i] is .Split { .. } { choice = true } }
+    if choice {
+        let _ = b.emit(Op.Match)?
+        b.prog[a] = Op.Atomic { end: b.prog.len() }
+    } else if b.prog.len() == a + 1 {
+        b.prog.truncate(a)
+    } else {
+        b.prog[a] = Op.Jump { to: a + 1 }
+    }
+}
+
+priv fn Builder.repeat(mut b: Builder, p: RegexParser, node: u64, min: u64, max: u64, lazy: bool, own: bool, flags: u32) fails { BadPattern } {
+    let size0 = b.prog.len()
+    if max == 0 {
+        // Never runs, but what is wrong in it is still wrong.
+        b.build(p, node, flags)?
+        b.prog.truncate(size0)
+        return
+    }
+    for i in 0..min {
+        b.round(p, node, own, flags)?
         // A body that makes no steps makes none however often it is repeated.
         if i == 0 && b.prog.len() == size0 { return }
     }
@@ -181,7 +209,7 @@ priv fn Builder.repeat(mut b: Builder, p: RegexParser, node: u64, min: u64, max:
         if empty { b.slots += 1 }
         let top = b.emit(Op.Fail)?
         if empty { let _ = b.emit(Op.Round { slot })? }
-        b.build(p, node, flags)?
+        b.round(p, node, own, flags)?
         if empty {
             let a = b.emit(Op.Fail)?
             b.prog[a] = Op.Again { slot, out: a + 2 }
@@ -201,7 +229,7 @@ priv fn Builder.repeat(mut b: Builder, p: RegexParser, node: u64, min: u64, max:
         tops.push(t)
         if empty { let _ = b.emit(Op.Round { slot })? }
         let size = b.prog.len()
-        b.build(p, node, flags)?
+        b.round(p, node, own, flags)?
         if i == min && b.prog.len() == size { break }
         if empty { rounds.push(b.emit(Op.Fail)?) }
     }
@@ -220,9 +248,9 @@ pub fn Regex.compile(pattern: [u8]) -> Regex fails { BadPattern } {
         match n {
             .Ref { .. } | .Cond { .. } => refs = true
             .Atomic { .. } => atomic = true
-            .Repeat { node, max, greed, .. } => {
+            .Repeat { node, min, max, greed } => {
                 if greed is .Possessive { atomic = true }
-                if max == MANY && p.width(node).lo == 0 { idle = true }
+                if max > min + 1 && p.width(node).lo == 0 { idle = true }
             }
             _ => {}
         }
@@ -234,7 +262,7 @@ pub fn Regex.compile(pattern: [u8]) -> Regex fails { BadPattern } {
     b.build(p, root, p.flags)?
     let _ = b.emit(Op.Match)?
     let from_start = b.prog[0] is .Place { at: .TextStart, .. }
-    Regex { prog: move b.prog, items: move b.items, slots: b.slots, refs, from_start }
+    Regex { prog: move b.prog, items: move b.items, slots: b.slots, least: p.width(root).lo, refs, from_start }
 }
 
 @derive(Copy)
@@ -283,7 +311,23 @@ priv fn in_set(items: [Item], c: u32, fold: u8, ascii: bool) -> bool {
     if in_items(items, c, ascii, true) { return true }
     if fold == 0 { return false }
     for x in others(c, fold) { if x != 0 && in_items(items, x, ascii, false) { return true } }
+    // Past U+FFFF, Python also asks for the first character of the upper case: that of U+0149 is U+02BC.
+    if fold == 1 {
+        let up: u32 = 0
+        for it in items {
+            if it is .Range { lo, hi } && hi > 0xffff {
+                if up == 0 { up = upper_first(lower_one(c)) }
+                if up >= lo && up <= hi { return true }
+            }
+        }
+    }
     false
+}
+
+priv fn upper_first(c: u32) -> u32 {
+    if row_of(UPPER_ONE, 2, c) is .Some(k) { return UPPER_ONE[k + 1] }
+    if row_of(UPPER_MORE, 4, c) is .Some(k) { return UPPER_MORE[k + 1] }
+    c
 }
 
 priv fn word_at(s: [u8], i: u64, ascii: bool) -> bool { i < s.len() && is_class(char_at(s, i).c, .Word, ascii) }
@@ -443,17 +487,19 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
                 let hit = false
                 if room {
                     let old: Vec<u64> = if neg && r.refs { slots.clone() } else { [] }
-                    let fresh: Vec<u64> = if memo { Vec.filled(seen.len(), 0) } else { [] }
+                    // What fails in here at some place fails there every time. After a match that isn't known.
+                    let fresh: Vec<u64> = if memo { seen.clone() } else { [] }
                     let before: Vec<u64> = if !neg && r.refs { slots.clone() } else { [] }
                     hit = r.run(s, pc + 1, at, mut slots, mut st, mut fresh, memo).is_some()
                     if st.tired { return .None }
+                    if memo && !hit { seen = move fresh }
                     if neg && r.refs { slots = move old }
                     if !neg && r.refs { for k in 0..slots.len() { if slots[k] != before[k] { stack.push(Back { pc: 0, pos: before[k], undo: k + 1 }) } } }
                 }
                 if hit != neg { pc = end } else { ok = false }
             }
             .Atomic { end } => {
-                let fresh: Vec<u64> = if memo { Vec.filled(seen.len(), 0) } else { [] }
+                let fresh: Vec<u64> = if memo { seen.clone() } else { [] }
                 let before: Vec<u64> = if r.refs { slots.clone() } else { [] }
                 let got = r.run(s, pc + 1, i, mut slots, mut st, mut fresh, memo)
                 if st.tired { return .None }
@@ -463,7 +509,10 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
                         i = e
                         pc = end
                     }
-                    .None => ok = false
+                    .None => {
+                        if memo { seen = move fresh }
+                        ok = false
+                    }
                 }
             }
         }
@@ -502,8 +551,14 @@ pub fn Regex.search(r: Regex, s: [u8]) -> bool {
 }
 
 priv fn Regex.search_with(r: Regex, s: [u8], mut slots: Vec<u64>, mut st: Run, mut seen: Vec<u64>, memo: bool) -> bool {
+    // No match starts where fewer characters are left than it takes.
+    let last = s.len()
+    for _k in 0..r.least {
+        if last == 0 { return false }
+        last = char_before(s, last)
+    }
     let i: u64 = 0
-    while true {
+    while i <= last {
         if r.prog[0] is .Char { c } && c < 0x80 {
             i = std.bytes.find_byte(s, i, s.len(), c.to_u8())
             if i >= s.len() { return false }

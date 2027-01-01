@@ -330,7 +330,7 @@ priv fn Parser.stage(mut p: Parser, mut h: Heap) -> Stage fails { ParseError } {
             let n: Option<u64> = .None
             if t.kind is .Num {
                 let v = p.number(mut h, t, true)?
-                if h.is_integral(v) && h.adjusted(v) <= MAX_EXPONENT {
+                if h.is_integral(v) && h.adjusted(v).abs() <= MAX_EXPONENT {
                     // A count too big for 64 bits is never reached.
                     let whole = h.as_i64(v)
                     n = .Some(if whole is .Some(x) { x.to_u64() } else { std.u64.MAX })

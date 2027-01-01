@@ -480,6 +480,7 @@ priv fn Heap.to_date(mut h: Heap, x: Val) -> Val fails { Bad } {
     out.push_byte(':')
     push_padded(mut out, rest % 60, 2)
     if !is_zero(frac) {
+        h.writable(frac)?
         let t2 = std.bytes.Bytes.new()
         push_num(h.limbs, mut h.dig, frac, mut t2)
         out.push_bytes(t2.view_range(1, t2.len()))

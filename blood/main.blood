@@ -40,7 +40,7 @@ const USAGE: str = """
 priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("jelq: $s") }
 
 /// An operating system error in Python's words.
-priv fn os_text(kind: std.sys.IoKind, path: [u8]) -> str {
+priv fn os_text(kind: std.sys.IoKind, path: Option<[u8]>) -> str {
     let code: i32 = match kind {
         .NotFound => 2
         .Denied => 13
@@ -52,7 +52,7 @@ priv fn os_text(kind: std.sys.IoKind, path: [u8]) -> str {
         .Other { code } => code
         _ => 0
     }
-    let tail = if path.len() > 0 { ": ${repr(arg_text(path))}" } else { "" }
+    let tail = if path is .Some(name) { ": ${repr(arg_text(name))}" } else { "" }
     if code == 0 { return "${kind.message()}$tail" }
     "[Errno $code] ${kind.message()}$tail"
 }
@@ -140,15 +140,17 @@ priv fn read_all(path: [u8], mut into: std.bytes.Bytes) needs { std.sys.Fs } fai
 
 priv fn run(move p: Program, move h: Heap, files: Vec<std.bytes.Bytes>, first: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
     let r = Runner.new(move p, move h) catch { std.sys.IoError { kind, .. } => {
-        say(os_text(kind, []))
+        say(os_text(kind, .None))
         return 1
     } }
     let bad_path: Vec<u8> = []
+    let reading = false
     try {
         r.start()?
         if first >= files.len() && !r.done() { r.read_stdin()? }
         for i in first..files.len() {
             if r.done() { break }
+            reading = true
             bad_path = files[i].view_of().to_vec()
             r.read_file(files[i])?
         }
@@ -158,7 +160,7 @@ priv fn run(move p: Program, move h: Heap, files: Vec<std.bytes.Bytes>, first: u
     } catch {
         Gone { .. } => return 0
         std.sys.IoError { kind, .. } => {
-            say(os_text(kind, []))
+            say(os_text(kind, .None))
             return 1
         }
         NoFile { kind } => {
@@ -167,7 +169,7 @@ priv fn run(move p: Program, move h: Heap, files: Vec<std.bytes.Bytes>, first: u
                 Gone { .. } => heard = false
                 std.sys.IoError { .. } => {}
             }
-            if heard { say(os_text(kind, bad_path)) }
+            if heard { say(os_text(kind, if reading { .Some(bad_path) } else { .None })) }
             return if heard { 1 } else { 0 }
         }
         Bad { .. } => {
@@ -212,7 +214,7 @@ pub fn main() -> u8 {
                 }
                 let text = std.bytes.Bytes.new()
                 read_all(args[i + 1], mut text) catch { std.sys.IoError { kind, .. } => {
-                    say("cannot read program file: ${os_text(kind, args[i + 1])}")
+                    say("cannot read program file: ${os_text(kind, .Some(args[i + 1]))}")
                     return 2
                 } }
                 if utf8_fault(text) is .Some(at) {

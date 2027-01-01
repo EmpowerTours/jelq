@@ -875,6 +875,73 @@ def gen_loops(r):
     return ["--", f"test(., {json.dumps(p)})"], "\n".join(lines).encode(), None
 
 
+def nest(r, depth):
+    """Alternatives that overlap, in nested groups and loops of every sort, over the letters a, b and c."""
+    alts = []
+    for _ in range(r.randint(1, 3)):
+        parts = []
+        for _ in range(r.randint(0, 3)):
+            p = r.choice(["a", "b", "c", "ab", "ba", "[ab]", ".", "", "(?<=a)", "(?=b)", "(?!c)", "\\1", "\\2"])
+            if depth > 0 and r.random() < 0.6:
+                p = r.choice(["(%s)", "(?:%s)", "(?:%s)", "(?>%s)", "(?=%s)", "(?!%s)"]) % nest(r, depth - 1)
+            n = r.randint(0, 3)
+            count = r.choice(["*", "+", "?", f"{{{n}}}", f"{{{n},}}", f"{{{n},{n + r.randint(0, 2)}}}"])
+            parts.append(f"(?:{p})" + r.choice(["", count, count + "?", count + "+", count + "+"]))
+        alts.append("".join(parts))
+    return "|".join(alts)
+
+
+def gen_nest(r):
+    if r.random() < 0.5:  # a loop whose rounds can't be taken back, or that is left for good
+        words = "|".join(
+            r.choice(["a", "b", "ab", "ba", "a?", "b*", "aab", "", "(?:a|ab)"]) for _ in range(r.randint(2, 3))
+        )
+        n = r.randint(0, 3)
+        count = r.choice([f"{{{n}}}", f"{{{n},}}", f"{{{n},{n + r.randint(0, 3)}}}"])
+        ends = ["", "a", "b", "a?", "(?<=b)", "ab", "c", "$"]
+        p = r.choice(["^(?:%s)%s+%s", "^(?>(?:%s)%s%s)", "^(?>(?:%s)%s?%s)"]) % (words, count, r.choice(ends))
+        lines = [json.dumps("".join(r.choice("aabc") for _ in range(r.randint(0, 7)))) for _ in range(40)]
+        return ["--", f"test(., {json.dumps(p + r.choice(ends))})"], "\n".join(lines).encode(), None
+    p = r.choice(["%s", "^(?:%s)$", "^(?:%s)c", "(%s)\\1", "^(?>%s)a", "(?:%s)b$"]) % nest(r, r.randint(1, 3))
+    lines = [json.dumps("".join(r.choice("aabc") for _ in range(r.randint(0, 9)))) for _ in range(12)]
+    return ["--", f"test(., {json.dumps(p)})"], "\n".join(lines).encode(), None
+
+
+CASED = [c for c in range(0x80, 0x1F000) if chr(c).lower() != chr(c) or chr(c).upper() != chr(c)]
+LONGER = [c for c in range(0x80, 0x1F000) if len(chr(c).upper()) > 1]
+
+
+def gen_sets(r):
+    """Sets and classes over all of Unicode, with and without case."""
+
+    def one():
+        return r.choice(
+            [
+                r.choice(CASED),
+                r.choice(LONGER),
+                r.randrange(0x21, 0x7F),
+                r.randrange(0xA0, 0xD800),
+                r.randrange(0xE000, 0x10000),
+                r.randrange(0x10000, 0x110000),
+            ]
+        )
+
+    def lit(c):
+        return ("\\" if c < 0x80 and not chr(c).isalnum() else "") + chr(c)
+
+    parts, near = [], []
+    for _ in range(r.randint(1, 4)):
+        a, b = sorted([one(), one()])
+        if r.random() < 0.4:
+            b = min(a + r.randint(0, 40), 0xD7FF if a < 0xD800 else 0x10FFFF)
+        parts.append(r.choice([lit(a), f"{lit(a)}-{lit(b)}", f"{lit(a)}-{lit(b)}", "\\w", "\\D", "\\s"]))
+        near += [a - 1, a, a + 1, b - 1, b, b + 1]
+    p = r.choice(["", "(?i)", "(?i)", "(?ai)"]) + r.choice(["[%s]", "[^%s]"]) % "".join(parts)
+    chars = [chr(c) for c in near + [one() for _ in range(20)] if 0x1F < c < 0xD800 or 0xDFFF < c < 0x110000]
+    lines = [json.dumps(x, ensure_ascii=False) for c in chars for x in {c, c.lower(), c.upper(), c.upper()[0]}]
+    return ["--", f"test(., {json.dumps(p, ensure_ascii=False)})"], "\n".join(lines).encode(), None
+
+
 def gen_objects(r):
     """Objects with many keys, in any order and some twice."""
 
@@ -922,6 +989,8 @@ KINDS = {
     "long": gen_long,
     "hang": gen_hang,
     "loops": gen_loops,
+    "nest": gen_nest,
+    "sets": gen_sets,
 }
 
 
@@ -947,7 +1016,7 @@ def work(job):
             args[-1].encode("utf-8")
         except UnicodeEncodeError:
             continue
-        signal.alarm(1 if kind in ("hang", "loops") else 60)
+        signal.alarm(1 if kind in ("hang", "loops", "nest") else 60)
         try:
             a = reference(args, data)
         except TooSlow:

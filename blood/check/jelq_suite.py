@@ -208,6 +208,33 @@ def test_own_empty_loop_with_more_steps_than_can_be_remembered():
     assert (p.returncode, p.stdout) == (0, b"true\n")
 
 
+def test_own_patterns_that_once_differed():
+    for pattern, texts in {
+        "^(?:a|ab){2}+$": ["aba", "aa", "ab"],
+        "^(?:[0-9]|[0-9]+-){2}+$": ["1-2", "12"],
+        "^(?:a|ab){2,3}+c": ["abac", "aac"],
+        "^(?>(?:a||b){0,3}(?<=[ab]))$": ["ba", "b"],
+        "^(?>(?:a?|c){0,3}a)a$": ["ccaa", "aa"],
+        "(){0,2}?(?(1)a|b)": ["a", "b"],
+        "(?i)[\u0225-\U00011395]": ["\u0149", "\u1fc2", "a"],
+        "(?<=a*){0}b": ["b"],
+        "(?:(?<=a*)b){0}": ["b"],
+        "(?(007)a)": ["a"],
+        "^(a|aa)+\\1" + "b" * 50 + "$": ["a" * 45],
+    }.items():
+        args = ["--", f"test(., {json.dumps(pattern)})"]
+        data = "".join(json.dumps(t) + "\n" for t in texts).encode()
+        p = real_run([BINARY, *args], input=data, capture_output=True, check=False, timeout=20)
+        q = real_run([sys.executable, SCRIPT, *args], input=data, capture_output=True, check=False)
+        assert (p.returncode, p.stdout, p.stderr) == (q.returncode, q.stdout, q.stderr), (pattern, p, q)
+
+
+def test_own_no_total_when_memory_runs_out():
+    limit = f'ulimit -v 250000; {{ cat; printf \'{{"a":"\'; head -c 600000000 /dev/zero; }} | "{BINARY}" "sum(.a)"'
+    p = real_run(["bash", "-c", limit], input=b'{"a":1}\n' * 1000, capture_output=True, check=False)
+    assert p.returncode != 0 and p.stdout == b"" and p.stderr
+
+
 def test_own_arguments_that_are_not_utf8():
     for args in (
         [b'"\xff\xc3"'],

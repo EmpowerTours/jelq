@@ -107,6 +107,8 @@ pub struct RegexParser {
     behind: Option<u64>
     /// Conditions on a group's number, and where each was first written.
     asked: Vec<(u64, u64)>
+    /// Has a condition on a group inside that same group.
+    inside: bool
     /// Nested groups being read.
     depth: u64
 }
@@ -659,6 +661,12 @@ priv fn RegexParser.group(mut p: RegexParser, mut verbose: bool, first: bool) ->
     .Some(p.node(Rn.Group { id, add, del, node }))
 }
 
+priv fn zeros(name: [u32]) -> u64 {
+    let n: u64 = 0
+    while n < name.len() && name[n] == '0' { n += 1 }
+    n
+}
+
 /// (?(1)yes|no), from after "(?(".
 priv fn RegexParser.condition(mut p: RegexParser, verbose: bool, start: u64) -> u64 fails { BadPattern } {
     let name = p.until(')', "group name")?
@@ -668,7 +676,7 @@ priv fn RegexParser.condition(mut p: RegexParser, verbose: bool, start: u64) -> 
     if number {
         id = digits_value(name, 10)
         if id == 0 { fail p.wrong("bad group number", name.len() + 1) }
-        if id >= 1_073_741_823 { fail p.wrong("invalid group reference ${chars_text(name)}", name.len() + 1) }
+        if id >= 1_073_741_823 { fail p.wrong("invalid group reference ${chars_text(name[zeros(name)..name.len()])}", name.len() + 1) }
         p.asked.push((id, p.tell() - name.len() - 1))
     } else {
         p.check_name(name)?
@@ -676,6 +684,7 @@ priv fn RegexParser.condition(mut p: RegexParser, verbose: bool, start: u64) -> 
         if id == 0 { fail p.wrong("unknown group name ${chars_repr(name)}", name.len() + 1) }
     }
     p.check_behind(id)?
+    if id < p.groups.len() && !p.groups[id].closed { p.inside = true }
     p.depth += 1
     if p.depth > MAX_GROUP_DEPTH { fail BadPattern { msg: "maximum recursion depth exceeded" } }
     let yes = p.sequence(verbose, false)?
@@ -746,12 +755,14 @@ pub fn RegexParser.read(pattern: [u8]) -> (RegexParser, u64) fails { BadPattern 
     }
     let p = RegexParser {
         src, index: 0, next: Unit { end: true, esc: false, c: 0 }, nodes: [], kids: [], items: [], flags: 0,
-        groups: [GroupInfo { closed: false, w: Width { lo: 0, hi: 0 } }], names: [], behind: .None, asked: [], depth: 0,
+        groups: [GroupInfo { closed: false, w: Width { lo: 0, hi: 0 } }], names: [], behind: .None, asked: [], inside: false, depth: 0,
     }
     p.advance()?
     let root = p.alternatives(false, true)?
     if p.flags & F_A == 0 { p.flags = p.flags | F_U } else if p.flags & F_U != 0 { fail BadPattern { msg: "ASCII and UNICODE flags are incompatible" } }
     if !p.next.end { fail p.wrong("unbalanced parenthesis", 0) }
     for a in p.asked { if a.0 >= p.groups.len() { fail p.wrong_at("invalid group reference ${a.0}", a.1) } }
+    // In Python such a condition can see the end of the group from an attempt that was given up.
+    if p.inside { fail BadPattern { msg: "a condition on a group inside that group is not supported by this version" } }
     (p, root)
 }
