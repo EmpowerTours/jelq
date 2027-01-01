@@ -117,6 +117,8 @@ priv fn Runner.read_stdin(mut r: Runner) needs { std.sys.Stdio } fails { Bad, st
 struct NoFile { kind: std.sys.IoKind }
 
 priv fn Runner.read_file(mut r: Runner, path: [u8]) needs { std.sys.Stdio, std.sys.Fs } fails { Bad, std.sys.IoError, Gone, NoFile } {
+    // Opening can wait too, for a pipe that nobody writes to yet.
+    r.flush()?
     let fd: std.os.Fd = std.sys.Fs.open_os(std.path.OsPath.from_bytes(path), std.sys.OpenHow.Read) catch { std.sys.IoError { kind, .. } => fail NoFile { kind } }
     defer std.sys.Fs.close_quiet(move fd)
     let buf = std.bytes.Bytes.with_capacity(1 << 17)

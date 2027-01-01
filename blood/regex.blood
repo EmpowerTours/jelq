@@ -176,7 +176,7 @@ priv fn Builder.repeat(mut b: Builder, p: RegexParser, node: u64, min: u64, max:
         if i == 0 && b.prog.len() == size0 { return }
     }
     if max == MANY {
-        let empty = b.refs && p.width(node).lo == 0
+        let empty = p.width(node).lo == 0
         let slot = b.slots
         if empty { b.slots += 1 }
         let top = b.emit(Op.Fail)?

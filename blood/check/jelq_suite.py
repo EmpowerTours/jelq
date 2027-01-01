@@ -188,6 +188,26 @@ def test_own_files_in_order_and_lines_counted_across_them():
             assert (p.returncode, p.stdout, p.stderr) == (q.returncode, q.stdout, q.stderr), (args, p, q)
 
 
+def test_own_results_come_before_the_next_file_is_opened():
+    with tempfile.TemporaryDirectory() as d:
+        a, b = Path(d) / "a", Path(d) / "b"
+        a.write_text("1")
+        os.mkfifo(b)  # opening it waits for someone to write
+        with real_popen([BINARY, ". + 1", a, b], stdout=subprocess.PIPE, bufsize=0) as p:
+            try:
+                assert test_jelq._readline_with_timeout(p.stdout, 5) == b"2\n"
+                b.write_text("5\n")
+                assert p.stdout.read() == b"6\n"
+            finally:
+                p.kill()
+
+
+def test_own_empty_loop_with_more_steps_than_can_be_remembered():
+    data = b'"' + b"a" * 100_000 + b'"\n'
+    p = real_run([BINARY, 'test(., "(?:)*|x{100000}")'], input=data, capture_output=True, check=False, timeout=20)
+    assert (p.returncode, p.stdout) == (0, b"true\n")
+
+
 def test_own_arguments_that_are_not_utf8():
     for args in (
         [b'"\xff\xc3"'],

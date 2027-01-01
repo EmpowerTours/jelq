@@ -32,17 +32,17 @@ On 1 January 2027, with Python 3.13.18, against jelq.py at commit 655f55c:
 - **No wrong total was found in any run.** One wrong `true`/`false` was: `test()` answered differently from Python for a rare kind of
   pattern, a lazy loop over something that can match nothing, followed by a part that depends on that group, like
   `(){0,2}?(?(1)a|b)`. It is fixed, and `check/diff.py` now has a kind of program that looks for it ("loops").
-- **Random programs:** 229,937 on this version: 229,678 the same, 259 known differences (below), nothing else. About 60%
-  ran clean; the others are programs that should fail, compared by message and exit code. Earlier builds went through some
-  800,000 more.
+- **Random programs:** 219,945 on this version: 219,714 the same, 231 known differences (below), nothing else. About 60%
+  ran clean; the others are programs that should fail, compared by message and exit code. Earlier builds went through about
+  a million more.
 - **Numbers of thousands of digits:** 2,000 programs, 0 different.
-- **Hard patterns:** 2,478 programs, 0 different. Another 22 couldn't be compared, because jelq.py took over a second.
-- **Jelq's own tests, plus ours for streaming, memory and arguments:** 67 of 67 passed. 10 more were skipped because they look inside
+- **Hard patterns:** 2,456 programs, 0 different. Another 44 couldn't be compared, because jelq.py took over a second.
+- **Jelq's own tests, plus ours for streaming, memory and arguments:** 69 of 69 passed. 10 more were skipped because they look inside
   Python or at the repository.
 - **Real data:** Jelq's case study of 2,100 Monad deposits, 3 programs, same output.
 
 Speed, on a 4-core cloud machine (Intel Xeon), 1,000,000 records a job, median of 3, with jq 1.7 and jaq 3.3.0. It was measured on an
-earlier build of the same day; the changes since are in the patterns of `test()`, which these jobs don't use. "Wrong" means the total isn't exact.
+earlier build of the same day; the changes since are in the patterns of `test()`, which these jobs don't use, and in when output is written between files. "Wrong" means the total isn't exact.
 
 | Job | Tool | Seconds | Peak memory | Answer |
 |---|---|---|---|---|
@@ -90,7 +90,8 @@ Every one of these stops or refuses. None gives another amount.
 - **`--version`** says `jelq-blood`.
 
 Some patterns can still take very long on hostile text, as SPEC.md §5b says: those with back-references, conditions or
-atomic groups. Other patterns can't here, even ones that hang Python, like `(a+)+$`.
+atomic groups. Other patterns can't here, even ones that hang Python, like `(a+)+$`, unless the text is enormous: the memory of what
+failed stops at 1 GB (steps in the pattern times bytes in the text, past 8 billion), and beyond that it is a plain run, like Python's.
 
 ## How it is made
 

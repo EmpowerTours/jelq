@@ -83,8 +83,11 @@ def right(job, name, out, want):
         return perf.check(names[job], "jelq" if name.startswith("jelq") else "jq", out, want)
     rows = [json.loads(x, parse_float=Decimal) for x in out.read_text().splitlines()]
     if job == "one sum (prices)":
-        return rows[0] * 100 == want
-    got = {g["key"]: g["value"] for g in rows} if name.startswith("jelq") else rows[0]
+        return len(rows) == 1 and rows[0] * 100 == want
+    ours = name.startswith("jelq")
+    if len(rows) != (len(want) if ours else 1):
+        return False
+    got = {g["key"]: g["value"] for g in rows} if ours else rows[0]
     return {k: v * 100 for k, v in got.items()} == want
 
 

@@ -210,9 +210,7 @@ priv fn RegexParser.check_name(p: RegexParser, name: [u32]) fails { BadPattern }
     let ok = true
     for i in 0..name.len() {
         let c = name[i]
-        let letter = c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80 && in_ranges(WORD_RANGES, c)
-        if !letter && (i == 0 || c < '0' || c > '9') { ok = false }
-        if i == 0 && c >= 0x80 && in_ranges(DIGIT_RANGES, c) { ok = false }
+        if i == 0 && !in_ranges(NAME_START_RANGES, c) || i > 0 && !in_ranges(NAME_RANGES, c) { ok = false }
     }
     if !ok { fail p.wrong("bad character in group name ${chars_repr(name)}", name.len() + 1) }
 }
@@ -516,7 +514,7 @@ priv fn flag_of(c: u32) -> u32 {
 }
 
 priv fn RegexParser.flag_error(p: RegexParser, u: Unit, other: str) -> BadPattern {
-    let alpha = !u.esc && (is_letter(u.c) || u.c >= 0x80 && in_ranges(WORD_RANGES, u.c) && !in_ranges(DIGIT_RANGES, u.c))
+    let alpha = !u.esc && in_ranges(LETTER_RANGES, u.c)
     p.wrong(if alpha { "unknown flag" } else { other }, unit_len(u))
 }
 

@@ -56,7 +56,7 @@ def blood(args, data):
     return p.stdout, p.stderr, p.returncode
 
 
-def verdict(a, b, args=()):
+def verdict(a, b, args, data):
     """'same', 'known' (a difference the README lists) or 'DIFFERENT'."""
     if a == b:
         return "same"
@@ -69,19 +69,27 @@ def verdict(a, b, args=()):
         and b"exponent-notation limit" in b[1]
     ):
         return "known"
-    # How deep values and programs may be nested depends on Python's stack.
-    if "nested too deeply" in text and a[2] in (1, 2):
+    # How deep values and programs may be nested depends on Python's stack. The Blood version goes on, or stops
+    # in its own words; what was written before is the same.
+    if "nested too deeply" in text and a[2] in (1, 2) and b[2] in (0, 1, 2) and b[0].startswith(a[0]):
         return "known"
     if b"is not supported by this version" in b[1] and b[2] == 2:
         return "known"
     # A slip in Python's own re: a search that starts with (?a:\\W) or the like looks for its first character
-    # without the "a". re.match gets it right, and so does the Blood version.
-    if a[2] == b[2] == 0 and args and PREFIX_SLIP.search(args[-1]):
+    # without the "a". re.match gets it right, and so must the Blood version.
+    if a[2] == b[2] == 0 and not b[1] and b[0] == by_match(args[-1], data):
         return "known"
     return "DIFFERENT"
 
 
-PREFIX_SLIP = re.compile(r"\(\?[a-z]*a[a-z]*(-[a-z]+)?:")
+def by_match(program, data):
+    """What `test(., "...")` prints when re.match is tried at every place in turn, instead of re.search."""
+    m = re.fullmatch(r'test\(\., (".*")\)', program, re.DOTALL)
+    if not m:
+        return None
+    p = re.compile(json.loads(m[1]))
+    texts = [json.loads(line) for line in data.decode("utf-8", "surrogatepass").split("\n")]
+    return b"".join(b"true\n" if any(p.match(t, i) for i in range(len(t) + 1)) else b"false\n" for t in texts)
 
 
 # -- generators
@@ -612,6 +620,11 @@ BROKEN = [
     "(?P<",
     "(?P<1>a)",
     "(?P<n>",
+    "(?P<a\u0301>a)",
+    "(?P<\u0301a>a)",
+    "(?P<²>a)",
+    "(?P<ª٣>a)",
+    "(?P<٣>a)",
     "(?P=zz)",
     "(?<a)",
     "(?L)",
@@ -946,7 +959,7 @@ def work(job):
             b = blood(args, data)
         except subprocess.TimeoutExpired:
             b = (b"", b"timeout", None)
-        v = verdict(a, b, args)
+        v = verdict(a, b, args, data)
         ran = "ran" if a[2] == 0 else "error"
         tally[kind, v, ran] = tally.get((kind, v, ran), 0) + 1
         if v == "DIFFERENT":
