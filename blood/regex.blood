@@ -37,6 +37,8 @@ pub struct Regex {
     least: u64
     /// Has back-references or the like, so that what failed once at a place may not fail there again.
     refs: bool
+    /// No loop can go round without moving on, so what comes of a step at a place is always the same.
+    sure: bool
     from_start: bool
 }
 
@@ -44,9 +46,12 @@ const MAX_PROG: u64 = 2_000_000
 
 const MAX_MEMO_BITS: u64 = 8_000_000_000
 
-/// A run without that memory is given up after this many steps, a quarter of a minute or so, and a thousand more for each
-/// byte of the text: a pattern can ask for more steps than there are seconds in a year.
+/// A run is given up after this many steps, a quarter to half a minute, and a thousand more for each byte of the text:
+/// a pattern can ask for more steps than there are seconds in a year.
 const MAX_STEPS: u64 = 5_000_000_000
+
+/// How many ends of matches in groups are kept.
+const MAX_ENDS: u64 = 4_000_000
 
 struct Builder {
     prog: Vec<Op>
@@ -286,7 +291,7 @@ pub fn Regex.compile(pattern: [u8]) -> Regex fails { BadPattern } {
     b.build(p, root, p.flags)?
     let _ = b.emit(Op.Match)?
     let from_start = b.prog[0] is .Place { at: .TextStart, .. }
-    Regex { prog: move b.prog, items: move b.items, slots: b.slots, least: p.width(root).lo, refs, from_start }
+    Regex { prog: move b.prog, items: move b.items, slots: b.slots, least: p.width(root).lo, refs, sure: !idle, from_start }
 }
 
 @derive(Copy)
@@ -295,6 +300,8 @@ struct Back {
     pos: u64
     /// Above zero: not a choice, but slot `undo - 1` gets `pos` back.
     undo: u64
+    /// How long `path` was.
+    path: u64
 }
 
 const UNSET: u64 = 0xffff_ffff_ffff_ffff
@@ -309,6 +316,22 @@ struct Run {
     log: Vec<u64>
     base: u64
     lost: bool
+    /// Where the match of such a group ends, for the steps and places (bits of `seen`) that led to one.
+    ends: Map<u64, u64>
+}
+
+/// Takes what a long piece of work in one step costs from the steps that are left.
+priv fn Run.pay(mut st: Run, steps: u64) { st.steps = if st.steps > steps { st.steps - steps } else { 0 } }
+
+/// A group matched up to `end` from every step and place in `path`.
+priv fn Run.reached(mut st: Run, mut seen: Vec<u64>, path: Vec<u64>, end: u64) {
+    for bit in path {
+        if st.ends.len() < MAX_ENDS {
+            st.ends.insert(bit, end)
+        } else {
+            seen[bit / 64] = seen[bit / 64] & ~(1u64 << (bit % 64))
+        }
+    }
 }
 
 priv fn is_class(c: u32, class: Class, ascii: bool) -> bool {
@@ -397,6 +420,9 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
     let pc = pc0
     let i = pos0
     let n = s.len()
+    // The choices that are still open or led to where we are: what was tried and isn't in here has failed.
+    let path: Vec<u64> = []
+    let keep = memo && st.deep && r.sure
     while true {
         let ok = true
         if st.steps == 0 {
@@ -405,7 +431,10 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
         }
         st.steps -= 1
         match r.prog[pc] {
-            .Match => return .Some(i)
+            .Match => {
+                if keep { st.reached(mut seen, path, i) }
+                return .Some(i)
+            }
             .Fail => ok = false
             .Char { c } => {
                 if i < n && (if c < 0x80 { s[i].to_u32() == c } else { char_at(s, i).c == c }) {
@@ -457,10 +486,16 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
                 if memo {
                     let bit = pc * (n + 1) + i
                     if seen[bit / 64] >> (bit % 64) & 1 == 1 {
+                        if keep && st.ends.lookup(bit) is .Some(end) {
+                            st.reached(mut seen, path, end)
+                            return .Some(end)
+                        }
                         ok = false
                     } else {
                         seen[bit / 64] = seen[bit / 64] | (1u64 << (bit % 64))
-                        if st.deep && !st.lost {
+                        if keep {
+                            path.push(bit)
+                        } else if st.deep && !st.lost {
                             if st.log.len() - st.base > seen.len() {
                                 st.lost = true
                                 st.log.truncate(st.base)
@@ -471,13 +506,13 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
                     }
                 }
                 if ok {
-                    stack.push(Back { pc: y, pos: i, undo: 0 })
+                    stack.push(Back { pc: y, pos: i, undo: 0, path: path.len() })
                     pc = x
                 }
             }
             .Jump { to } => pc = to
             .Mark { slot } | .Round { slot } => {
-                stack.push(Back { pc: 0, pos: slots[slot], undo: slot + 1 })
+                stack.push(Back { pc: 0, pos: slots[slot], undo: slot + 1, path: 0 })
                 slots[slot] = i
                 pc += 1
             }
@@ -487,6 +522,12 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
                 let a = slots[id * 2]
                 let b = slots[id * 2 + 1]
                 if a == UNSET || b == UNSET || b < a {
+                    ok = false
+                } else if b - a <= n - i && std.bytes.eq(s[a..b], s[i..i + (b - a)]) {
+                    st.pay((b - a) / 128)
+                    i += b - a
+                    pc += 1
+                } else if fold == 0 {
                     ok = false
                 } else {
                     let j = i
@@ -504,6 +545,7 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
                             }
                         }
                     }
+                    st.pay(j - i)
                     if ok {
                         i = j
                         pc += 1
@@ -514,6 +556,7 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
                 let at = i
                 let room = true
                 if back {
+                    st.pay(std.num.min(width, i))
                     for _k in 0..width {
                         if at == 0 {
                             room = false
@@ -524,20 +567,22 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
                 }
                 let hit = false
                 if room {
+                    if r.refs { st.pay(8 + slots.len() / 4) }
                     let old: Vec<u64> = if neg && r.refs { slots.clone() } else { [] }
                     let before: Vec<u64> = if !neg && r.refs { slots.clone() } else { [] }
                     hit = r.inner(s, pc + 1, end, at, mut slots, mut st, mut seen, memo).is_some()
                     if st.tired { return .None }
                     if neg && r.refs { slots = move old }
-                    if !neg && r.refs { for k in 0..slots.len() { if slots[k] != before[k] { stack.push(Back { pc: 0, pos: before[k], undo: k + 1 }) } } }
+                    if !neg && r.refs { for k in 0..slots.len() { if slots[k] != before[k] { stack.push(Back { pc: 0, pos: before[k], undo: k + 1, path: 0 }) } } }
                 }
                 if hit != neg { pc = end } else { ok = false }
             }
             .Atomic { end } => {
+                if r.refs { st.pay(8 + slots.len() / 4) }
                 let before: Vec<u64> = if r.refs { slots.clone() } else { [] }
                 let got = r.inner(s, pc + 1, end, i, mut slots, mut st, mut seen, memo)
                 if st.tired { return .None }
-                if r.refs { for k in 0..slots.len() { if slots[k] != before[k] { stack.push(Back { pc: 0, pos: before[k], undo: k + 1 }) } } }
+                if r.refs { for k in 0..slots.len() { if slots[k] != before[k] { stack.push(Back { pc: 0, pos: before[k], undo: k + 1, path: 0 }) } } }
                 match got {
                     .Some(e) => {
                         i = e
@@ -558,6 +603,7 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
             } else {
                 pc = b.pc
                 i = b.pos
+                path.truncate(b.path)
                 found = true
                 break
             }
@@ -571,6 +617,12 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
 priv fn Regex.inner(r: Regex, s: [u8], pc0: u64, end: u64, pos0: u64, mut slots: Vec<u64>, mut st: Run, mut seen: Vec<u64>, memo: bool) -> Option<u64> {
     if !memo { return r.run(s, pc0, pos0, mut slots, mut st, mut seen, false) }
     let deep = st.deep
+    if r.sure {
+        st.deep = true
+        let got = r.run(s, pc0, pos0, mut slots, mut st, mut seen, true)
+        st.deep = deep
+        return got
+    }
     let base = st.base
     let lost = st.lost
     st.deep = true
@@ -612,14 +664,14 @@ pub fn Regex.search(r: Regex, s: [u8]) -> Option<bool> {
     let slots: Vec<u64> = Vec.filled(r.slots, UNSET)
     let none: Vec<u64> = []
     let most = MAX_STEPS + s.len() * 1000
-    let st = Run { steps: if r.refs { most } else { (s.len() + 64) * 64 }, tired: false, deep: false, log: [], base: 0, lost: false }
+    let st = Run { steps: if r.refs { most } else { (s.len() + 64) * 64 }, tired: false, deep: false, log: [], base: 0, lost: false, ends: Map.new<u64, u64>() }
     if r.search_with(s, mut slots, mut st, mut none, false) { return .Some(true) }
     if !st.tired { return .Some(false) }
     if r.refs { return .None }
     // The memory of what failed must itself fit in memory; past that it is a plain run, like Python's.
     let bits = r.prog.len() * (s.len() + 1)
     let memo = bits <= MAX_MEMO_BITS
-    let again = Run { steps: if memo { std.u64.MAX } else { most }, tired: false, deep: false, log: [], base: 0, lost: false }
+    let again = Run { steps: if memo { most + 4 * bits } else { most }, tired: false, deep: false, log: [], base: 0, lost: false, ends: Map.new<u64, u64>() }
     let seen: Vec<u64> = Vec.filled(if memo { bits / 64 + 1 } else { 0 }, 0)
     let found = r.search_with(s, mut slots, mut again, mut seen, memo)
     if again.tired { .None } else { .Some(found) }

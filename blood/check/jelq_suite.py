@@ -383,6 +383,14 @@ def test_own_patterns_that_hang_python_finish():
         (r"(a|aa)+b", "a" * 5000, b"false\n"),
         (r"(.*)*x$", "a" * 3000, b"false\n"),
         (r"(?:a?){30}a{30}", "a" * 30, b"true\n"),
+        (r"(?>a*)b", "a" * 100_000, b"false\n"),
+        (r"a*+b", "a" * 100_000, b"false\n"),
+        (r"(?=a*$)b", "a" * 100_000, b"false\n"),
+        (r"(?=(?:a(?=a*))*$)b", "a" * 1000, b"false\n"),
+        (r"(?:(?!a*b)a)*c", "a" * 20_000, b"false\n"),
+        (r"(?:(?>(?:a|aa)+)|b)*c", "a" * 20_000, b"false\n"),
+        (r"^(a*)\1b$", "a" * 100_000, b"false\n"),
+        (r"(?i)^(a*)\1b$", "a" * 50_000 + "A" * 1000, b"false\n"),
     ):
         t = time.perf_counter()
         p = real_run(
@@ -471,20 +479,26 @@ def test_own_program_files():
 def test_own_patterns_that_would_take_hours_are_given_up():
     """Only what can't be remembered is left to run plainly, and that ends in an error: never in a wrong answer."""
     runs = []
-    for pattern, text in (
-        (r"^(?:(a)|a|aa)+\1?(?(1)b|c)$", "a" * 200),
-        (r"^(a|aa)+\1b$", "a" * 200),
-    ):
-        args = [BINARY, "--", f"test(.s, {json.dumps(pattern)}) |> count by ."]
-        data = b'{"s":"b"}\n' + json.dumps({"s": text}).encode()
-        runs.append(real_popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
-        runs[-1].stdin.write(data)
-        runs[-1].stdin.close()
-        runs[-1].stdin = None
-    for p in runs:
-        out, err = p.communicate(timeout=120)
-        assert (p.returncode, out) == (1, b""), (p.args, out, err)
-        assert err.startswith(b"jelq: input line 2: test() gave up: this pattern takes too long on this text"), err
+    try:
+        for pattern, text in (
+            (r"^(?:(a)|a|aa)+\1?(?(1)b|c)$", "a" * 200),
+            (r"^(a|aa)+\1b$", "a" * 200),
+        ):
+            args = [BINARY, "--", f"test(.s, {json.dumps(pattern)}) |> count by ."]
+            data = b'{"s":"b"}\n' + json.dumps({"s": text}).encode()
+            runs.append(real_popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+            runs[-1].stdin.write(data)
+            runs[-1].stdin.close()
+            runs[-1].stdin = None
+        for p in runs:
+            out, err = p.communicate(timeout=120)
+            assert (p.returncode, out) == (1, b""), (p.args, out, err)
+            assert err.startswith(b"jelq: input line 2: test() gave up: this pattern takes too long on this text"), err
+    finally:
+        for p in runs:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
 
 
 def main():

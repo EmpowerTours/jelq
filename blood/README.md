@@ -34,26 +34,28 @@ On 1 January 2027, with Python 3.13.18, against jelq.py at commit 655f55c:
   some 90,000 runs of its own, found none.
 - **Against answers worked out separately:** a third evaluator, written from SPEC.md alone without looking at either version, with numbers of its
   own on plain whole numbers, agreed with both on every amount, date and group: 345,000 programs over 7.6 million records on an earlier
-  build of the day, and 52,000 more since, the last 15,000 on this one. So did every day from year 1 to 9999.
+  build of the day, and 66,000 more since, the last 14,000 on this one. So did every day from year 1 to 9999.
 - **Patterns:** some rare patterns of `test()` did answer wrong in earlier versions, which could put a wrong record in a total: loops
   whose rounds can't be taken back (`{2}+`), atomic groups around loops that can match nothing, lazy loops over nothing, and sets that
   reach past U+FFFF without case. They are fixed, and `check/diff.py` has kinds of programs that find each of them ("loops", "nest", "sets").
   A second review of the patterns alone, with 3.7 million of them, then found no wrong answer, and two kinds that were slow, since fixed.
-- **Random programs:** 239,984 of 24 kinds on this version: 237,307 the same, 2,677 known differences (below), nothing else. More than half
-  ran clean; the others are programs that should fail, compared by message and exit code. Another 239,983 agreed with a corrected jelq.py, and
-  earlier builds went through about two million more.
+- **Random programs:** 239,987 of 24 kinds on this version: 237,157 the same, 2,830 known differences (below), nothing else. More than half
+  ran clean; the others are programs that should fail, compared by message and exit code. Another 239,982 agreed with a corrected jelq.py, and
+  earlier builds went through about two and a half million more.
 - **Numbers of thousands of digits:** 5,000 programs, 0 different. Products, quotients and remainders of up to 19 million digits, at the sizes
   where the method changes, agreed with Python's `decimal`, and so did 25,000 pairs of up to 60,000 digits with Python's whole numbers.
-- **Every small case, not random ones:** every pattern of up to 7 signs over seven small alphabets (12 million, nearly a million of them valid) on every
-  short text, and 2.2 million results on every pair of small numbers: 0 wrong.
-- **Hard patterns:** 2,465 programs on long texts and 9,986 that go through the run that remembers, 0 unexpected differences. Another 49
-  couldn't be compared, because jelq.py took over a second.
+- **Every small case, not random ones:** every pattern of up to 5, 6 or 7 signs over ten small alphabets (15 million, over a million of them valid)
+  on every short text, and 2.2 million results on every pair of small numbers: 0 wrong.
+- **Hard patterns:** 2,465 programs on long texts and 19,948 that go through the run that remembers, 0 unexpected differences. Another 87
+  couldn't be compared, because jelq.py took over a second. 199,000 patterns with lookarounds and atomic groups in one another, each on 105
+  texts, agreed with Python's `re` too, on a build where every pattern goes that way.
 - **Jelq's own tests, plus ours for streaming, memory, limits and arguments:** 79 of 79 passed. 10 more were skipped because they look inside
   Python or at the repository.
 - **Are the tests any good?** 395 small bugs were put into the code one at a time (a `<` for a `<=`, a 1 for a 0, a line gone). The tests
   here catch 348. The other 47, read one by one, change speed, memory or which error is given, not an amount. Earlier rounds of this showed
   what no test looked at, like two nested lists that differ in one place, and `check/diff.py` has kinds of programs for those now.
-- **Inputs steered by coverage:** 417,608 programs, each made from one that had reached new code, over 40 minutes of computer time: nothing unexpected.
+- **Inputs steered by coverage:** 490,000 programs, each made from one that had reached new code, over 53 minutes of computer time and the
+  last 72,000 on this version: nothing unexpected.
 - **Real data:** 1.2 million records of public data (share prices, COVID-19 counts, national accounts, flights, films, earthquakes, cities), totals
   by group worked out another way, and Jelq's case study of 2,100 Monad deposits: all right. JSONTestSuite's 318 files, each as one line: accepted
   and refused as it asks, and as jelq.py does, but for two blank ones, which are an empty stream here.
@@ -61,7 +63,7 @@ On 1 January 2027, with Python 3.13.18, against jelq.py at commit 655f55c:
   on an earlier build of the day: each accepted or refused as it should be, without a crash.
 - **Size:** 600,000,000 records (6 GB) through one `sum`, to the last digit, and a single record of 2.3 GB. 1.8 billion more in a stream
   that didn't end for 43 minutes, with every one of 3,693 running totals right and memory that never grew.
-- **Memory errors:** 230,000 random programs on builds with Clang's address and undefined-behaviour checks, 80,000 of them on this
+- **Memory errors:** 310,000 random programs on builds with Clang's address and undefined-behaviour checks, 80,000 of them on this
   version: none.
 - **Faults:** memory limits from nothing to plenty, and every single read, write and request for memory
   of three runs made to fail in turn, some 2,800 runs: the right answer, or an error and a
@@ -131,10 +133,10 @@ None of these gives another amount. In most of them this version stops or refuse
   without an error. jelq.py stops with a traceback.
 - **`--version`** says `jelq-blood`.
 - **Patterns that would take hours** on hostile text (SPEC.md §5b) end here with "test() gave up: this pattern takes too long on this text"
-  and status 1, after about a quarter of a minute. That can only happen with back-references or conditions, like `^(a|aa)+\1b$`; with an
-  atomic group (or a possessive loop) together with a loop that can match nothing, anywhere in the pattern; and on texts so long that the
-  memory of what failed would pass 1 GB (steps in the pattern times bytes in the text, past 8 billion). Other patterns always finish here, even
-  ones that hang Python, like `(a+)+$`.
+  and status 1, after a quarter of a minute to a minute, or later on texts of many megabytes. That can happen with back-references or
+  conditions, like `^(a|aa)+\1b$`; with an atomic group, a possessive loop or a lookaround together with a loop that can match nothing,
+  anywhere in the pattern; and on texts so long that the memory of what failed would pass 1 GB (steps in the pattern times bytes in the
+  text, past 8 billion). With other patterns the time grows in step with the text, even with ones that hang Python, like `(a+)+$`.
 
 ## How it is made
 

@@ -10,6 +10,7 @@ go after what a rewrite gets wrong: long numbers, scales, text, dates, JSON synt
 
 import io
 import json
+import math
 import multiprocessing
 import os
 import random
@@ -77,10 +78,13 @@ def verdict(a, b, args, data):
     # in its own words; what was written before is the same.
     if "nested too deeply" in text and a[2] in (1, 2) and b[2] in (0, 1, 2) and b[0].startswith(a[0]):
         return "known"
-    if b[2] == 2 and (
-        b"is not supported by this version" in b[1] or b"the pattern is too large for this version" in b[1]
-    ):
+    if b[2] == 2 and b"is not supported by this version" in b[1]:
         return "known"
+    # More than 2,000,000 steps, which takes a count or counts in the pattern that come to that.
+    if b[2] == 2 and b"the pattern is too large for this version" in b[1]:
+        counts = [int(x) for x in re.findall(r"\{(?:\d*,)?(\d+)", args[-1])]
+        if math.prod(counts) * len(args[-1]) > 2_000_000:
+            return "known"
     # jelq.py 0.3.0 takes any white space of Unicode for a blank; the Blood version only JSON's own. With that line
     # broken for both, jelq.py has to write the same before it stops.
     if b[2] == 1 and (m := re.match(rb"jelq: input line (\d+): invalid input", b[1])):
@@ -1468,12 +1472,31 @@ def gen_hex(r):
     return ["--", prog], f'{{"h":{json.dumps(h)},"n":{num},"k":{w}}}'.encode(), None
 
 
+def inside(r, depth):
+    """Lookarounds and atomic groups in one another, with loops that always move on and no back-references."""
+    alts = []
+    for _ in range(r.choice([1, 1, 2, 2, 3])):
+        p = ""
+        for _ in range(r.randint(1, 4)):
+            if depth and r.random() < 0.5:
+                q = r.choice(["(?=%s)", "(?!%s)", "(?>%s)", "(?>%s)", "(?:%s)", "(?:%s)"]) % inside(r, depth - 1)
+                p += q + (r.choice(["", "*", "+", "*?", "+?", "{1,3}", "*+", "++", "{2,}"]) if q[2] == ":" else "")
+            else:
+                p += r.choice(["a", "b", "a", "b", ".", "[ab]", "ab", "ba", "c"])
+                p += r.choice(["", "", "", "*", "+", "?", "*?", "+?", "??", "*+", "++", "{1,2}", "{2}", "{0,2}?"])
+        alts.append(p)
+    return "|".join(alts)
+
+
 def gen_memo(r):
     """Any pattern after one that takes so many steps that the rest goes through the run that remembers."""
     p = r.choice(
         [
             lambda: pattern(r, 2),
             lambda: nest(r, r.randint(1, 3)),
+            lambda: inside(r, r.randint(1, 3)),
+            lambda: inside(r, r.randint(1, 3)),
+            lambda: f"(?:(?={inside(r, 2)})[ab])*",
             lambda: loop(r, 2),
             lambda: loop(r, 2) + r.choice(["(?:a?)*+", "(?:|a)++", "(?>b?)", "a*+", ""]),
             lambda: f"(?:{nest(r, 2)})" + r.choice(["+", "*", "{1,3}", "*+"]),
