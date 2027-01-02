@@ -23,10 +23,13 @@ from __future__ import annotations
 import calendar
 import datetime
 import decimal
+import io
 import json
 import os
 import re
+import select
 import sys
+import warnings
 from collections.abc import Callable, Iterable, Iterator
 from decimal import Decimal
 from functools import lru_cache
@@ -37,7 +40,7 @@ Expr = Callable[[Value, Value], Value]  # (input, $acc) -> value
 Stage = Callable[[Iterator[Value]], Iterator[Value]]
 
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 
 class JelqError(Exception):
@@ -104,6 +107,9 @@ MAX_EXPONENT = 10_000
 # otherwise exhaust Python's recursion limit (about 120 nested parentheses).
 MAX_NESTING = 64
 
+# Each stage is a generator that pulls from the one before it, on the C stack. Tens of thousands overflow it.
+MAX_STAGES = 5_000
+
 
 def _norm(d: Decimal) -> Decimal:
     return d.copy_abs() if not d else d  # erase -0, keep scale (-0.00 -> 0.00)
@@ -117,8 +123,11 @@ def _fmt(d: Decimal) -> str:
 
 def _parse_number(text: str) -> Decimal:
     """Exact decimal from JSON-number text, with the exponent-notation guard."""
-    d = Decimal(text)  # the constructor is exact (no context rounding)
-    if ("e" in text or "E" in text) and abs(d.adjusted()) > MAX_EXPONENT:
+    try:
+        d = Decimal(text)  # the constructor is exact (no context rounding)
+    except decimal.InvalidOperation:  # an exponent of 19 digits or more: beyond what a Decimal can hold
+        d = None
+    if d is None or (("e" in text or "E" in text) and abs(d.adjusted()) > MAX_EXPONENT):
         raise JelqError(f"number {text[:40]} exceeds the exponent-notation limit of 1e±{MAX_EXPONENT}")
     return _norm(d)
 
@@ -565,7 +574,9 @@ _BUILTINS: dict[str, tuple[int, Callable[..., Value]]] = {
 def _compile_regex(pattern: str) -> re.Pattern[str]:
     """Compile a test() pattern. Called at parse time only: patterns are literals in the program."""
     try:
-        return re.compile(pattern)
+        with warnings.catch_warnings():  # with -W error, a doubtful pattern would end in a traceback
+            warnings.simplefilter("ignore")
+            return re.compile(pattern)
     except (re.error, OverflowError, RecursionError, ValueError) as e:
         raise JelqError(f"invalid regex {pattern[:40]!r}: {e}") from None
 
@@ -708,6 +719,8 @@ class Parser:
     def program(self) -> Stage:
         stages = [self.stage()]
         while self.accept("|>"):
+            if len(stages) == MAX_STAGES:
+                self.fail(f"program has too many stages (limit {MAX_STAGES})")
             stages.append(self.stage())
         if self.peek().kind != "eof":
             self.fail("expected '|>' or end of program")
@@ -1134,7 +1147,7 @@ def run_lines(src: str, lines: Iterable[str] | Iterable[bytes]) -> Iterator[Valu
                     line = line.decode("utf-8")
                 except UnicodeDecodeError as e:
                     raise JelqError(f"not valid UTF-8 (byte {e.start + 1})") from None
-            text = line.strip()
+            text = line.strip(" \t\r\n")  # JSON's own white space: a line of anything else is a bad record, not a blank
             if text:
                 yield decode_record(text)
 
@@ -1179,6 +1192,50 @@ exit status: 0 ok, 1 runtime error (input line is reported), 2 usage or parse er
 spec: SPEC.md   version: {__version__}"""
 
 
+def _say(text: str) -> None:
+    """A message for people. With stderr closed it goes nowhere: print() would put it among the results."""
+    if sys.stderr is not None:
+        print(text, file=sys.stderr)
+
+
+class _Patient(io.RawIOBase):
+    """A raw stream that waits when it isn't ready. If whoever started us left a pipe in non-blocking mode, Python
+    takes "nothing there yet" for the end of the input, and the total would be that of the records so far."""
+
+    def __init__(self, raw: io.RawIOBase) -> None:
+        self.raw = raw
+
+    def readable(self) -> bool:
+        return self.raw.readable()
+
+    def writable(self) -> bool:
+        return self.raw.writable()
+
+    def readinto(self, b: Any) -> int:
+        while (n := self.raw.readinto(b)) is None:
+            select.select([self.raw], [], [])
+        return n
+
+    def write(self, b: Any) -> int:
+        while (n := self.raw.write(b)) is None:
+            select.select([], [self.raw], [])
+        return n
+
+
+def _stdin() -> Any:
+    buf = sys.stdin.buffer
+    return io.BufferedReader(_Patient(buf.raw), 1 << 17) if isinstance(buf, io.BufferedReader) else buf
+
+
+def _stdout() -> Any:
+    """With PYTHONUNBUFFERED, sys.stdout.buffer is a raw file, whose write() may take only a part."""
+    buf = sys.stdout.buffer
+    raw = buf if isinstance(buf, io.RawIOBase) else getattr(buf, "raw", None)
+    if raw is None or (raw is not buf and getattr(os, "get_blocking", lambda fd: True)(raw.fileno())):
+        return buf
+    return io.BufferedWriter(_Patient(raw))
+
+
 def _parse_args(argv: list[str]) -> tuple[str, list[str]] | int:
     """(program, files), or an exit code. Unknown '-x' words are programs, not flags."""
     args = argv[1:]
@@ -1193,16 +1250,16 @@ def _parse_args(argv: list[str]) -> tuple[str, list[str]] | int:
             return 0
         if a == "-f":
             if len(args) < 2:
-                print("jelq: -f needs a file name", file=sys.stderr)
+                _say("jelq: -f needs a file name")
                 return 2
             try:
                 with open(args[1], "rb") as f:
                     src = f.read().decode("utf-8")
             except OSError as e:
-                print(f"jelq: cannot read program file: {e}", file=sys.stderr)
+                _say(f"jelq: cannot read program file: {e}")
                 return 2
             except UnicodeDecodeError as e:
-                print(f"jelq: program file is not valid UTF-8 (byte {e.start + 1})", file=sys.stderr)
+                _say(f"jelq: program file is not valid UTF-8 (byte {e.start + 1})")
                 return 2
             args = args[2:]
             continue
@@ -1210,14 +1267,19 @@ def _parse_args(argv: list[str]) -> tuple[str, list[str]] | int:
             args = args[1:]
             break
         if re.fullmatch(r"--[A-Za-z][-A-Za-z]*", a):
-            print(f"jelq: unknown option {a} (see jelq --help)", file=sys.stderr)
+            _say(f"jelq: unknown option {a} (see jelq --help)")
             return 2
         break
     if src is None:
         if not args:
-            print(USAGE.split("\n\n")[0], file=sys.stderr)
+            _say(USAGE.split("\n\n")[0])
             return 2
-        src, args = args[0], args[1:]
+        try:
+            # The bytes that were typed, read as UTF-8 whatever the locale made of them.
+            src, args = os.fsencode(args[0]).decode("utf-8"), args[1:]
+        except UnicodeDecodeError as e:
+            _say(f"jelq: program is not valid UTF-8 (byte {e.start + 1})")
+            return 2
     return src, args
 
 
@@ -1229,26 +1291,29 @@ def main(argv: list[str]) -> int:
     try:
         compile_program(src)
     except JelqError as e:
-        print(f"jelq: {e}", file=sys.stderr)
+        _say(f"jelq: {e}")
         if e.pointer():
-            print(e.pointer(), file=sys.stderr)
+            _say(e.pointer())
         return 2
 
     # Bytes in, bytes out: NDJSON is UTF-8 by definition, whatever the locale says.
     def lines() -> Iterator[bytes]:
         if not paths:
-            yield from sys.stdin.buffer  # each line is returned as soon as it arrives on a pipe
+            yield from _stdin()  # each line is returned as soon as it arrives on a pipe
         for p in paths:
             with open(p, "rb") as f:
                 yield from f
 
-    out = sys.stdout.buffer
+    if sys.stdout is None or (sys.stdin is None and not paths):
+        _say("jelq: standard input or output is closed")
+        return 1
+    out = _stdout()
     try:
         for v in run_lines(src, lines()):
             out.write(encode_record(v).encode("utf-8") + b"\n")
             out.flush()  # progressive: each result is visible downstream immediately
     except JelqError as e:
-        print(f"jelq: {e}", file=sys.stderr)
+        _say(f"jelq: {e}")
         return 1
     except BrokenPipeError:
         # Downstream closed (e.g. `| head`): not an error. Point stdout at /dev/null so the
@@ -1256,10 +1321,10 @@ def main(argv: list[str]) -> int:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 0
     except OSError as e:
-        print(f"jelq: {e}", file=sys.stderr)  # e.g. an input file that does not exist
+        _say(f"jelq: {e}")  # e.g. an input file that does not exist
         return 1
     except MemoryError:
-        print("jelq: out of memory (see SPEC.md §5 on resource use)", file=sys.stderr)
+        _say("jelq: out of memory (see SPEC.md §5 on resource use)")
         return 1
     return 0
 
