@@ -1,0 +1,267 @@
+/// Where values live. A value is a small copyable handle into one Heap; everything a record makes is
+/// appended, and released in one step when the record is done. State that must outlive a record (an
+/// accumulator, a group's key) is copied out into a Kept.
+namespace jelq
+
+@derive(Copy, std.Eq)
+pub enum Kind {
+    Null
+    Bool
+    Num
+    Str
+    Arr
+    Obj
+}
+
+/// Null. Bool: a is 0 or 1. Str: e bytes at h.bytes[a..]. Arr: e values at h.vals[a..]. Obj: e pairs
+/// (key, value) at h.vals[a..]. Num: (neg ? -1 : 1) * m * 10^e, where m is `a` itself when n is 0
+/// (then a < 10^18), and otherwise the n limbs at h.limbs[a..] (then m >= 10^18). Zero is never negative.
+@derive(Copy)
+pub struct Val {
+    pub a: u64
+    pub e: i64
+    pub n: u32
+    pub kind: Kind
+    pub neg: bool
+}
+
+pub const NULL: Val = Val { a: 0, e: 0, n: 0, kind: Kind.Null, neg: false }
+pub const ZERO: Val = Val { a: 0, e: 0, n: 0, kind: Kind.Num, neg: false }
+
+pub fn boolean(b: bool) -> Val { Val { a: if b { 1 } else { 0 }, e: 0, n: 0, kind: .Bool, neg: false } }
+
+/// The run stops: the message is in h.err (or h.oom is set).
+pub struct Bad {}
+
+pub struct Frame {
+    obj: bool
+    from: u64
+}
+
+pub struct Heap {
+    pub bytes: std.bytes.Bytes
+    pub limbs: Vec<u32>
+    pub vals: Vec<Val>
+    /// Values of the arrays and objects being built.
+    pub tmp: Vec<Val>
+    pub frames: Vec<Frame>
+    pub err: std.bytes.Bytes
+    pub oom: bool
+    /// Work space for arithmetic.
+    pub s1: Vec<u32>
+    pub s2: Vec<u32>
+    pub r: Vec<u32>
+    pub q: Vec<u32>
+    pub dig: std.bytes.Bytes
+    pub canon: std.bytes.Bytes
+}
+
+pub fn Heap.new() -> Heap {
+    Heap {
+        bytes: std.bytes.Bytes.new(), limbs: [], vals: [], tmp: [], frames: [], err: std.bytes.Bytes.new(), oom: false,
+        s1: [], s2: [], r: [], q: [], dig: std.bytes.Bytes.new(), canon: std.bytes.Bytes.new(),
+    }
+}
+
+@derive(Copy)
+pub struct Mark {
+    bytes: u64
+    limbs: u64
+    vals: u64
+}
+
+/// The further of two places.
+pub fn Mark.or_later(m: Mark, o: Mark) -> Mark {
+    Mark { bytes: std.num.max(m.bytes, o.bytes), limbs: std.num.max(m.limbs, o.limbs), vals: std.num.max(m.vals, o.vals) }
+}
+
+/// Bytes used on the heap since m.
+pub fn Heap.since(h: Heap, m: Mark) -> u64 {
+    h.bytes.len() - m.bytes + (h.limbs.len() - m.limbs) * 4 + (h.vals.len() - m.vals) * VAL_SIZE
+}
+
+const VAL_SIZE: u64 = std.mem.size_of<Val>()
+
+pub fn Heap.mark(h: Heap) -> Mark { Mark { bytes: h.bytes.len(), limbs: h.limbs.len(), vals: h.vals.len() } }
+
+pub fn Heap.release(mut h: Heap, m: Mark) {
+    h.bytes.truncate(m.bytes)
+    h.limbs.truncate(m.limbs)
+    h.vals.truncate(m.vals)
+}
+
+/// Stops the run with a message.
+pub fn Heap.stop(mut h: Heap, msg: str) -> Bad {
+    h.err.clear()
+    h.err.push_str(msg)
+    Bad {}
+}
+
+pub fn Heap.text(h: Heap, v: Val) -> [u8] { h.bytes.view_range(v.a, v.a + v.e.to_u64()) }
+
+pub fn str_at(at: u64, len: u64) -> Val { Val { a: at, e: len.to_i64(), n: 0, kind: .Str, neg: false } }
+
+pub fn Heap.add_text(mut h: Heap, s: [u8]) -> Val {
+    let at = h.bytes.len()
+    h.bytes.push_bytes(s)
+    str_at(at, s.len())
+}
+
+/// Moves h.tmp[from..] into a finished array or object.
+pub fn Heap.close(mut h: Heap, kind: Kind, from: u64) -> Val {
+    let at = h.vals.len()
+    let n = h.tmp.len() - from
+    h.vals.reserve(n)
+    for i in from..h.tmp.len() { h.vals.push(h.tmp[i]) }
+    h.tmp.truncate(from)
+    Val { a: at, e: (if kind is .Obj { n / 2 } else { n }).to_i64(), n: 0, kind, neg: false }
+}
+
+/// A value of its own, out of any record's reach.
+pub struct Kept {
+    pub v: Val
+    /// A long value stays on the heap from one record to the next (see Runner.settle): v is then a place there,
+    /// and what the blob holds is old.
+    pub here: bool
+    /// Empty, or the one place its text, limbs and inner values are in.
+    blob: Vec<Blob>
+}
+
+/// Text, limbs and inner values that belong to values outside the heap.
+pub struct Blob {
+    bytes: std.bytes.Bytes
+    limbs: Vec<u32>
+    vals: Vec<Val>
+}
+
+pub fn Kept.new() -> Kept { Kept { v: NULL, here: false, blob: [] } }
+
+priv fn inline_val(v: Val) -> bool {
+    match v.kind {
+        .Null | .Bool => true
+        .Num => v.n == 0
+        _ => v.e == 0
+    }
+}
+
+/// Copies v out of the heap.
+pub fn Kept.save(mut k: Kept, h: Heap, v: Val) {
+    k.v = v
+    k.here = false
+    if inline_val(v) {
+        // An empty text, array or object keeps no place in a heap that will have moved on.
+        if !(v.kind is .Num) && !(v.kind is .Bool) { k.v.a = 0 }
+        return
+    }
+    if k.blob.len() == 0 { k.blob.push(Blob.new()) }
+    k.v = fill(mut k.blob[0], h, v)
+}
+
+/// Bytes that the value takes outside the heap.
+pub fn Kept.size(k: Kept) -> u64 {
+    if inline_val(k.v) { return 0 }
+    k.blob[0].bytes.len() + k.blob[0].limbs.len() * 4 + k.blob[0].vals.len() * VAL_SIZE
+}
+
+priv fn fill(mut out: Blob, h: Heap, v: Val) -> Val {
+    out.bytes.clear()
+    out.limbs.clear()
+    out.vals.clear()
+    out.add(h, v)
+}
+
+pub fn Blob.new() -> Blob { Blob { bytes: std.bytes.Bytes.new(), limbs: [], vals: [] } }
+
+/// Copies v out of the heap, after what is already here.
+pub fn Blob.add(mut out: Blob, h: Heap, v: Val) -> Val {
+    let i = out.vals.len()
+    let top = save_one(mut out, h, v)
+    while i < out.vals.len() {
+        let c = out.vals[i]
+        out.vals[i] = save_one(mut out, h, c)
+        i += 1
+    }
+    top
+}
+
+/// Copies one value's own storage; the values inside it still point into the heap.
+priv fn save_one(mut b: Blob, h: Heap, v: Val) -> Val {
+    let r = v
+    match v.kind {
+        .Num => if v.n > 0 {
+            r.a = b.limbs.len()
+            for i in v.a..v.a + v.n.to_u64() { b.limbs.push(h.limbs[i]) }
+        }
+        .Str => {
+            r.a = b.bytes.len()
+            b.bytes.push_bytes(h.text(v))
+        }
+        .Arr | .Obj => {
+            r.a = b.vals.len()
+            let n = if v.kind is .Obj { v.e.to_u64() * 2 } else { v.e.to_u64() }
+            for i in v.a..v.a + n { b.vals.push(h.vals[i]) }
+        }
+        _ => {}
+    }
+    r
+}
+
+/// The value on the heap: put back there, unless it never left.
+pub fn Kept.load(k: Kept, mut h: Heap) -> Val {
+    if k.here { return k.v }
+    if !inline_val(k.v) {
+        let blob = k.blob[0]
+        let bytes = h.bytes.len()
+        let limbs = h.limbs.len()
+        let vals = h.vals.len()
+        h.bytes.push_bytes(blob.bytes)
+        for x in blob.limbs { h.limbs.push(x) }
+        for x in blob.vals { h.vals.push(moved(x, bytes, limbs, vals)) }
+        return moved(k.v, bytes, limbs, vals)
+    }
+    k.v
+}
+
+priv fn moved(v: Val, bytes: u64, limbs: u64, vals: u64) -> Val {
+    let r = v
+    match v.kind {
+        .Num => if v.n > 0 { r.a += limbs }
+        .Str => r.a += bytes
+        .Arr | .Obj => r.a += vals
+        _ => {}
+    }
+    r
+}
+
+/// Puts one of many values kept together back on the heap.
+pub fn Blob.load(b: Blob, mut h: Heap, v: Val) -> Val {
+    let i = h.vals.len()
+    let top = b.load_one(mut h, v)
+    while i < h.vals.len() {
+        let c = h.vals[i]
+        h.vals[i] = b.load_one(mut h, c)
+        i += 1
+    }
+    top
+}
+
+priv fn Blob.load_one(b: Blob, mut h: Heap, v: Val) -> Val {
+    let r = v
+    match v.kind {
+        .Num => if v.n > 0 {
+            r.a = h.limbs.len()
+            for i in v.a..v.a + v.n.to_u64() { h.limbs.push(b.limbs[i]) }
+        }
+        .Str => {
+            r.a = h.bytes.len()
+            h.bytes.push_bytes(b.bytes.view_range(v.a, v.a + v.e.to_u64()))
+        }
+        .Arr | .Obj => {
+            r.a = h.vals.len()
+            let n = if v.kind is .Obj { v.e.to_u64() * 2 } else { v.e.to_u64() }
+            for i in v.a..v.a + n { h.vals.push(b.vals[i]) }
+        }
+        _ => {}
+    }
+    r
+}

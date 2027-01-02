@@ -1,0 +1,2 @@
+/// Jelq in Blood: the exact-decimal NDJSON pipeline language, checked against jelq.py.
+Package { name: "jelq", version: "0.1.0", entry: "jelq.main" }

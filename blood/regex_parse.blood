@@ -1,0 +1,799 @@
+/// The patterns of test(): the syntax of Python's re module, with its errors. One thing is missing and
+/// refused: \N{...}, a character by name.
+namespace jelq
+
+@derive(Copy)
+pub enum At {
+    TextStart
+    LineStart
+    /// At the end, or before a newline that ends the text.
+    End
+    LineEnd
+    TextEnd
+    Edge
+    NotEdge
+}
+
+@derive(Copy, std.Eq)
+pub enum Class {
+    Digit
+    Space
+    Word
+}
+
+@derive(Copy)
+pub enum Item {
+    One { c: u32 }
+    Range { lo: u32, hi: u32 }
+    Cat { class: Class, neg: bool }
+}
+
+const MANY: u64 = 4_294_967_295
+const MAX_WIDTH: u64 = 1 << 62
+
+const F_I: u32 = 1
+const F_M: u32 = 2
+const F_S: u32 = 4
+const F_X: u32 = 8
+const F_A: u32 = 16
+const F_U: u32 = 32
+const F_L: u32 = 64
+const F_TYPES: u32 = 112
+
+@derive(Copy, std.Eq)
+pub enum Greed {
+    Greedy
+    Lazy
+    Possessive
+}
+
+@derive(Copy)
+pub enum Rn {
+    Nothing
+    Char { c: u32, neg: bool }
+    Any
+    Set { from: u64, count: u64, neg: bool }
+    Place { at: At }
+    Seq { from: u64, count: u64 }
+    Alt { from: u64, count: u64 }
+    Repeat { node: u64, min: u64, max: u64, greed: Greed }
+    /// id 0: no number of its own.
+    Group { id: u64, add: u32, del: u32, node: u64 }
+    Atomic { node: u64 }
+    Look { back: bool, neg: bool, node: u64 }
+    Never
+    Ref { id: u64 }
+    Cond { id: u64, yes: u64, no: u64, two: bool }
+}
+
+pub struct BadPattern { msg: str }
+
+struct Name {
+    name: str
+    id: u64
+}
+
+@derive(Copy)
+struct Width {
+    lo: u64
+    hi: u64
+}
+
+@derive(Copy)
+struct GroupInfo {
+    closed: bool
+    w: Width
+}
+
+/// The next unit of the pattern: a character, a backslash with the character after it, or the end.
+@derive(Copy)
+struct Unit {
+    end: bool
+    esc: bool
+    c: u32
+}
+
+pub struct RegexParser {
+    src: Vec<u32>
+    index: u64
+    next: Unit
+    nodes: Vec<Rn>
+    kids: Vec<u64>
+    items: Vec<Item>
+    flags: u32
+    groups: Vec<GroupInfo>
+    names: Vec<Name>
+    /// Groups opened before the lookbehind being read, if there is one.
+    behind: Option<u64>
+    /// Conditions on a group's number, and where each was first written.
+    asked: Vec<(u64, u64)>
+    /// Has a condition on a group inside that same group.
+    inside: bool
+    /// Nested groups being read.
+    depth: u64
+}
+
+/// Python gives up on patterns nested about this deeply.
+const MAX_GROUP_DEPTH: u64 = 400
+
+priv fn RegexParser.at(p: RegexParser, i: u64) -> u32 { p.src[i] }
+
+priv fn RegexParser.advance(mut p: RegexParser) fails { BadPattern } {
+    let i = p.index
+    if i >= p.src.len() {
+        p.next = Unit { end: true, esc: false, c: 0 }
+        return
+    }
+    let c = p.src[i]
+    if c == '\\' {
+        i += 1
+        if i >= p.src.len() { fail p.wrong_at("bad escape (end of pattern)", p.src.len() - 1) }
+        p.index = i + 1
+        p.next = Unit { end: false, esc: true, c: p.src[i] }
+        return
+    }
+    p.index = i + 1
+    p.next = Unit { end: false, esc: false, c }
+}
+
+priv fn unit_len(u: Unit) -> u64 { if u.end { 0 } else if u.esc { 2 } else { 1 } }
+
+priv fn RegexParser.tell(p: RegexParser) -> u64 { p.index - unit_len(p.next) }
+
+priv fn RegexParser.wrong_at(p: RegexParser, msg: str, pos: u64) -> BadPattern {
+    let lines: u64 = 0
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..p.src.len() {
+        if p.src[i] == '\n' {
+            lines += 1
+            if i < pos {
+                line += 1
+                start = i + 1
+            }
+        }
+    }
+    if lines == 0 { return BadPattern { msg: "$msg at position $pos" } }
+    BadPattern { msg: "$msg at position $pos (line $line, column ${pos - start + 1})" }
+}
+
+/// An error `back` characters before the next unit.
+priv fn RegexParser.wrong(p: RegexParser, msg: str, back: u64) -> BadPattern { p.wrong_at(msg, p.tell() - back) }
+
+priv fn RegexParser.eat(mut p: RegexParser, c: u32) -> bool fails { BadPattern } {
+    if p.next.end || p.next.esc || p.next.c != c { return false }
+    p.advance()?
+    true
+}
+
+priv fn RegexParser.take(mut p: RegexParser) -> Unit fails { BadPattern } {
+    let u = p.next
+    p.advance()?
+    u
+}
+
+priv fn RegexParser.sees(p: RegexParser, c: u32) -> bool { !p.next.end && !p.next.esc && p.next.c == c }
+
+priv fn RegexParser.sees_digit(p: RegexParser) -> bool { !p.next.end && !p.next.esc && p.next.c >= '0' && p.next.c <= '9' }
+
+priv fn chars_text(cs: [u32]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in cs { push_char(mut out, c) }
+    printable(out)
+}
+
+priv fn chars_repr(cs: [u32]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in cs { push_char(mut out, c) }
+    repr(out)
+}
+
+priv fn unit_text(u: Unit) -> str { if u.esc { chars_text(['\\', u.c]) } else { chars_text([u.c]) } }
+
+priv fn RegexParser.until(mut p: RegexParser, stop: u32, what: str) -> Vec<u32> fails { BadPattern } {
+    let out: Vec<u32> = []
+    while true {
+        let u = p.take()?
+        if u.end {
+            if out.len() == 0 { fail p.wrong("missing $what", 0) }
+            fail p.wrong("missing ${chars_text([stop])}, unterminated name", out.len())
+        }
+        if !u.esc && u.c == stop {
+            if out.len() == 0 { fail p.wrong("missing $what", 1) }
+            break
+        }
+        if u.esc { out.push('\\') }
+        out.push(u.c)
+    }
+    out
+}
+
+priv fn RegexParser.check_name(p: RegexParser, name: [u32]) fails { BadPattern } {
+    let ok = true
+    for i in 0..name.len() {
+        let c = name[i]
+        if i == 0 && !in_ranges(NAME_START_RANGES, c) || i > 0 && !in_ranges(NAME_RANGES, c) { ok = false }
+    }
+    if !ok { fail p.wrong("bad character in group name ${chars_repr(name)}", name.len() + 1) }
+}
+
+priv fn RegexParser.named(p: RegexParser, name: str) -> Option<u64> {
+    for n in p.names { if n.name == name { return .Some(n.id) } }
+    .None
+}
+
+priv fn RegexParser.check_behind(p: RegexParser, id: u64) fails { BadPattern } {
+    if p.behind is .Some(limit) {
+        if id >= p.groups.len() || !p.groups[id].closed { fail p.wrong("cannot refer to an open group", 0) }
+        if id >= limit { fail p.wrong("cannot refer to group defined in the same lookbehind subpattern", 0) }
+    }
+}
+
+priv fn RegexParser.node(mut p: RegexParser, n: Rn) -> u64 {
+    p.nodes.push(n)
+    p.nodes.len() - 1
+}
+
+/// Up to `n` digits that `base` allows, added to the escape's text.
+priv fn RegexParser.more_digits(mut p: RegexParser, n: u64, base: u32, mut text: Vec<u32>) fails { BadPattern } {
+    for _i in 0..n {
+        if p.next.end || p.next.esc || p.next.c > 127 { return }
+        let d = (hex_value(p.next.c.to_u8()) ?? 99).to_u32()
+        if d >= base { return }
+        text.push(p.next.c)
+        p.advance()?
+    }
+}
+
+priv fn digits_value(cs: [u32], base: u64) -> u64 {
+    let x: u64 = 0
+    for c in cs {
+        if x > (1 << 40) { return x }
+        x = x * base + (hex_value(c.to_u8()) ?? 0).to_u64()
+    }
+    x
+}
+
+priv fn is_letter(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+/// What \a, \x41 and the like stand for, both inside [...] and outside. `text` is the escape so far.
+priv fn RegexParser.escaped_char(mut p: RegexParser, c: u32, mut text: Vec<u32>) -> Option<u32> fails { BadPattern } {
+    let fixed: u32 = match c {
+        'a' => 7
+        'f' => 12
+        'n' => 10
+        'r' => 13
+        't' => 9
+        'v' => 11
+        '\\' => '\\'
+        _ => 0
+    }
+    if fixed > 0 { return .Some(fixed) }
+    let want: u64 = match c {
+        'x' => 2
+        'u' => 4
+        'U' => 8
+        _ => 0
+    }
+    if want > 0 {
+        p.more_digits(want, 16, mut text)?
+        if text.len() != want + 2 { fail p.wrong("incomplete escape ${chars_text(text)}", text.len()) }
+        let x = digits_value(text[2..text.len()], 16)
+        if x > 0x10ffff { fail p.wrong("bad escape ${chars_text(text)}", text.len()) }
+        return .Some(x.to_u32())
+    }
+    if c == 'N' { fail p.wrong("\\N{...} is not supported by this version", 2) }
+    .None
+}
+
+priv fn RegexParser.octal(mut p: RegexParser, text: [u32]) -> u32 fails { BadPattern } {
+    let x = digits_value(text[1..text.len()], 8)
+    if x > 255 { fail p.wrong("octal escape value ${chars_text(text)} outside of range 0-0o377", text.len()) }
+    x.to_u32()
+}
+
+priv fn class_of_letter(c: u32) -> Option<Item> {
+    match c {
+        'd' => .Some(Item.Cat { class: .Digit, neg: false })
+        'D' => .Some(Item.Cat { class: .Digit, neg: true })
+        's' => .Some(Item.Cat { class: .Space, neg: false })
+        'S' => .Some(Item.Cat { class: .Space, neg: true })
+        'w' => .Some(Item.Cat { class: .Word, neg: false })
+        'W' => .Some(Item.Cat { class: .Word, neg: true })
+        _ => .None
+    }
+}
+
+/// An escape inside [...].
+priv fn RegexParser.set_escape(mut p: RegexParser, c: u32) -> Item fails { BadPattern } {
+    if c == 'b' { return Item.One { c: 8 } }
+    if class_of_letter(c) is .Some(item) { return item }
+    let text: Vec<u32> = ['\\', c]
+    if p.escaped_char(c, mut text)? is .Some(x) { return Item.One { c: x } }
+    if c >= '0' && c <= '7' {
+        p.more_digits(2, 8, mut text)?
+        return Item.One { c: p.octal(text)? }
+    }
+    if is_letter(c) || c == '8' || c == '9' { fail p.wrong("bad escape ${chars_text(text)}", 2) }
+    Item.One { c }
+}
+
+/// An escape outside [...].
+priv fn RegexParser.escape(mut p: RegexParser, c: u32) -> u64 fails { BadPattern } {
+    match c {
+        'A' => return p.node(Rn.Place { at: At.TextStart })
+        'Z' => return p.node(Rn.Place { at: At.TextEnd })
+        'b' => return p.node(Rn.Place { at: At.Edge })
+        'B' => return p.node(Rn.Place { at: At.NotEdge })
+        _ => {}
+    }
+    if class_of_letter(c) is .Some(item) {
+        p.items.push(item)
+        return p.node(Rn.Set { from: p.items.len() - 1, count: 1, neg: false })
+    }
+    let text: Vec<u32> = ['\\', c]
+    if p.escaped_char(c, mut text)? is .Some(x) { return p.node(Rn.Char { c: x, neg: false }) }
+    if c == '0' {
+        p.more_digits(2, 8, mut text)?
+        return p.node(Rn.Char { c: digits_value(text[1..text.len()], 8).to_u32(), neg: false })
+    }
+    if c >= '1' && c <= '9' {
+        if p.sees_digit() {
+            text.push(p.take()?.c)
+            if text[1] < '8' && text[2] < '8' && p.sees_digit() && p.next.c < '8' {
+                text.push(p.take()?.c)
+                let x = p.octal(text)?
+                return p.node(Rn.Char { c: x, neg: false })
+            }
+        }
+        let id = digits_value(text[1..text.len()], 10)
+        if id < p.groups.len() {
+            if !p.groups[id].closed { fail p.wrong("cannot refer to an open group", text.len()) }
+            p.check_behind(id)?
+            return p.node(Rn.Ref { id })
+        }
+        fail p.wrong("invalid group reference $id", text.len() - 1)
+    }
+    if is_letter(c) { fail p.wrong("bad escape ${chars_text(text)}", 2) }
+    p.node(Rn.Char { c, neg: false })
+}
+
+/// Alternatives: a|b|c.
+priv fn RegexParser.alternatives(mut p: RegexParser, verbose0: bool, top: bool) -> u64 fails { BadPattern } {
+    p.depth += 1
+    if p.depth > MAX_GROUP_DEPTH { fail BadPattern { msg: "maximum recursion depth exceeded" } }
+    let verbose = verbose0
+    let parts: Vec<u64> = []
+    while true {
+        parts.push(p.sequence(verbose, top && parts.len() == 0)?)
+        if !p.eat('|')? { break }
+        if top { verbose = p.flags & F_X != 0 }
+    }
+    p.depth -= 1
+    if parts.len() == 1 { return parts[0] }
+    // Like Python, a choice between single characters is one set: no second way to match the same text.
+    let single = true
+    for x in parts { if !p.is_single(x) { single = false } }
+    if single {
+        let from = p.items.len()
+        for x in parts {
+            match p.nodes[p.bare(x)] {
+                .Char { c, .. } => p.items.push(Item.One { c })
+                .Set { from: f, count, .. } => for k in f..f + count {
+                    let it = p.items[k]
+                    p.items.push(it)
+                }
+                _ => {}
+            }
+        }
+        return p.node(Rn.Set { from, count: p.items.len() - from, neg: false })
+    }
+    let from = p.kids.len()
+    for x in parts { p.kids.push(x) }
+    p.node(Rn.Alt { from, count: parts.len() })
+}
+
+/// What is inside (?:...) without flags, or the node itself.
+priv fn RegexParser.bare(p: RegexParser, n: u64) -> u64 {
+    let x = n
+    while p.nodes[x] is .Group { id, add, del, node } && id == 0 && add == 0 && del == 0 { x = node }
+    x
+}
+
+priv fn RegexParser.is_single(p: RegexParser, n: u64) -> bool {
+    match p.nodes[p.bare(n)] {
+        .Char { neg, .. } | .Set { neg, .. } => !neg
+        _ => false
+    }
+}
+
+priv fn RegexParser.finish_sequence(mut p: RegexParser, seq: [u64]) -> u64 {
+    if seq.len() == 1 { return seq[0] }
+    let from = p.kids.len()
+    for x in seq { p.kids.push(x) }
+    p.node(Rn.Seq { from, count: seq.len() })
+}
+
+priv fn RegexParser.sequence(mut p: RegexParser, verbose0: bool, first: bool) -> u64 fails { BadPattern } {
+    let verbose = verbose0
+    let seq: Vec<u64> = []
+    while true {
+        if p.next.end || p.sees('|') || p.sees(')') { break }
+        let u = p.take()?
+        if u.esc {
+            seq.push(p.escape(u.c)?)
+            continue
+        }
+        let c = u.c
+        if verbose {
+            if c == ' ' || c >= 9 && c <= 13 { continue }
+            if c == '#' {
+                while true {
+                    let t = p.take()?
+                    if t.end || !t.esc && t.c == '\n' { break }
+                }
+                continue
+            }
+        }
+        match c {
+            '[' => seq.push(p.set()?)
+            '.' => seq.push(p.node(Rn.Any))
+            '^' => seq.push(p.node(Rn.Place { at: At.LineStart }))
+            '$' => seq.push(p.node(Rn.Place { at: At.End }))
+            '*' | '+' | '?' | '{' => p.repeat(c, mut seq)?
+            '(' => match p.group(mut verbose, first && seq.len() == 0)? {
+                .Some(n) => seq.push(n)
+                .None => {}
+            }
+            _ => seq.push(p.node(Rn.Char { c, neg: false }))
+        }
+    }
+    p.finish_sequence(seq)
+}
+
+/// What follows "[".
+priv fn RegexParser.set(mut p: RegexParser) -> u64 fails { BadPattern } {
+    let here = p.tell() - 1
+    let items: Vec<Item> = []
+    let neg = p.eat('^')?
+    while true {
+        let a = p.take()?
+        if a.end { fail p.wrong("unterminated character set", p.tell() - here) }
+        if !a.esc && a.c == ']' && items.len() > 0 { break }
+        let one: Item = if a.esc { p.set_escape(a.c)? } else { Item.One { c: a.c } }
+        if !p.eat('-')? {
+            items.push(one)
+            continue
+        }
+        let b = p.take()?
+        if b.end { fail p.wrong("unterminated character set", p.tell() - here) }
+        if !b.esc && b.c == ']' {
+            items.push(one)
+            items.push(Item.One { c: '-' })
+            break
+        }
+        let two: Item = if b.esc { p.set_escape(b.c)? } else { Item.One { c: b.c } }
+        let bad = "bad character range ${unit_text(a)}-${unit_text(b)}"
+        let back = unit_len(a) + 1 + unit_len(b)
+        if one is .One(lo) && two is .One(hi) {
+            if hi < lo { fail p.wrong(bad, back) }
+            items.push(Item.Range { lo, hi })
+        } else {
+            fail p.wrong(bad, back)
+        }
+    }
+    if items.len() == 1 && items[0] is .One(c) { return p.node(Rn.Char { c, neg }) }
+    let from = p.items.len()
+    for x in items { p.items.push(x) }
+    p.node(Rn.Set { from, count: items.len(), neg })
+}
+
+/// A repeat of the last thing in the sequence.
+priv fn RegexParser.repeat(mut p: RegexParser, c: u32, mut seq: Vec<u64>) fails { BadPattern } {
+    let here = p.tell()
+    let min: u64 = 0
+    let max: u64 = MANY
+    match c {
+        '?' => max = 1
+        '+' => min = 1
+        '{' => {
+            if p.sees('}') {
+                seq.push(p.node(Rn.Char { c, neg: false }))
+                return
+            }
+            let lo: Vec<u32> = []
+            let hi: Vec<u32> = []
+            while p.sees_digit() { lo.push(p.take()?.c) }
+            if p.eat(',')? { while p.sees_digit() { hi.push(p.take()?.c) } } else { hi = lo.clone() }
+            if !p.eat('}')? {
+                seq.push(p.node(Rn.Char { c, neg: false }))
+                p.index = here
+                p.advance()?
+                return
+            }
+            if lo.len() > 0 { min = digits_value(lo, 10) }
+            if min >= MANY { fail BadPattern { msg: "the repetition number is too large" } }
+            if hi.len() > 0 {
+                max = digits_value(hi, 10)
+                if max >= MANY { fail BadPattern { msg: "the repetition number is too large" } }
+                if max < min { fail p.wrong("min repeat greater than max repeat", p.tell() - here) }
+            }
+        }
+        _ => {}
+    }
+    if seq.len() == 0 { fail p.wrong("nothing to repeat", p.tell() - here + 1) }
+    let node = seq[seq.len() - 1]
+    match p.nodes[node] {
+        .Place { .. } => fail p.wrong("nothing to repeat", p.tell() - here + 1)
+        .Repeat { .. } => fail p.wrong("multiple repeat", p.tell() - here + 1)
+        _ => {}
+    }
+    let greed: Greed = if p.eat('?')? { Greed.Lazy } else if p.eat('+')? { Greed.Possessive } else { Greed.Greedy }
+    let last = seq.len() - 1
+    seq[last] = p.node(Rn.Repeat { node, min, max, greed })
+}
+
+priv fn flag_of(c: u32) -> u32 {
+    match c {
+        'i' => F_I
+        'L' => F_L
+        'm' => F_M
+        's' => F_S
+        'x' => F_X
+        'a' => F_A
+        'u' => F_U
+        _ => 0
+    }
+}
+
+priv fn RegexParser.flag_error(p: RegexParser, u: Unit, other: str) -> BadPattern {
+    let alpha = !u.esc && in_ranges(LETTER_RANGES, u.c)
+    p.wrong(if alpha { "unknown flag" } else { other }, unit_len(u))
+}
+
+/// The letters of (?i), (?i:...) and (?i-s:...). `.None` when they were for the whole pattern.
+priv fn RegexParser.read_flags(mut p: RegexParser, start: u32) -> Option<(u32, u32)> fails { BadPattern } {
+    let add: u32 = 0
+    let del: u32 = 0
+    let c = start
+    if c != '-' {
+        while true {
+            let f = flag_of(c)
+            if c == 'L' { fail p.wrong("bad inline flags: cannot use 'L' flag with a str pattern", 0) }
+            add = add | f
+            if f & F_TYPES != 0 && add & F_TYPES != f { fail p.wrong("bad inline flags: flags 'a', 'u' and 'L' are incompatible", 0) }
+            let u = p.take()?
+            if u.end { fail p.wrong("missing -, : or )", 0) }
+            if !u.esc && (u.c == ')' || u.c == '-' || u.c == ':') {
+                c = u.c
+                break
+            }
+            if u.esc || flag_of(u.c) == 0 { fail p.flag_error(u, "missing -, : or )") }
+            c = u.c
+        }
+    }
+    if c == ')' {
+        p.flags = p.flags | add
+        return .None
+    }
+    if c == '-' {
+        let u = p.take()?
+        if u.end { fail p.wrong("missing flag", 0) }
+        if u.esc || flag_of(u.c) == 0 { fail p.flag_error(u, "missing flag") }
+        c = u.c
+        while true {
+            let f = flag_of(c)
+            if f & F_TYPES != 0 { fail p.wrong("bad inline flags: cannot turn off flags 'a', 'u' and 'L'", 0) }
+            del = del | f
+            let v = p.take()?
+            if v.end { fail p.wrong("missing :", 0) }
+            if !v.esc && v.c == ':' { break }
+            if v.esc || flag_of(v.c) == 0 { fail p.flag_error(v, "missing :") }
+            c = v.c
+        }
+    }
+    if add & del != 0 { fail p.wrong("bad inline flags: flag turned on and off", 1) }
+    .Some((add, del))
+}
+
+/// What follows "(". `.None` for a comment or flags, which add nothing to the sequence.
+priv fn RegexParser.group(mut p: RegexParser, mut verbose: bool, first: bool) -> Option<u64> fails { BadPattern } {
+    let start = p.tell() - 1
+    let capture = true
+    let atomic = false
+    let name: Vec<u32> = []
+    let add: u32 = 0
+    let del: u32 = 0
+    if p.eat('?')? {
+        let u = p.take()?
+        if u.end { fail p.wrong("unexpected end of pattern", 0) }
+        let c: u32 = if u.esc { 0 } else { u.c }
+        if c == 'P' {
+            if p.eat('<')? {
+                name = p.until('>', "group name")?
+                p.check_name(name)?
+            } else if p.eat('=')? {
+                let n = p.until(')', "group name")?
+                p.check_name(n)?
+                let id = p.named(chars_text(n)) ?? 0
+                if id == 0 { fail p.wrong("unknown group name ${chars_repr(n)}", n.len() + 1) }
+                if !p.groups[id].closed { fail p.wrong("cannot refer to an open group", n.len() + 1) }
+                p.check_behind(id)?
+                return .Some(p.node(Rn.Ref { id }))
+            } else {
+                let w = p.take()?
+                if w.end { fail p.wrong("unexpected end of pattern", 0) }
+                fail p.wrong("unknown extension ?P${unit_text(w)}", unit_len(w) + 2)
+            }
+        } else if c == ':' {
+            capture = false
+        } else if c == '#' {
+            while true {
+                if p.next.end { fail p.wrong("missing ), unterminated comment", p.tell() - start) }
+                let w = p.take()?
+                if !w.esc && w.c == ')' { break }
+            }
+            return .None
+        } else if c == '=' || c == '!' || c == '<' {
+            let back = false
+            let neg = c == '!'
+            let outer = p.behind
+            if c == '<' {
+                let w = p.take()?
+                if w.end { fail p.wrong("unexpected end of pattern", 0) }
+                if w.esc || w.c != '=' && w.c != '!' { fail p.wrong("unknown extension ?<${unit_text(w)}", unit_len(w) + 2) }
+                neg = w.c == '!'
+                back = true
+                if outer.is_none() { p.behind = .Some(p.groups.len()) }
+            }
+            let node = p.alternatives(verbose, false)?
+            if back { p.behind = outer }
+            if !p.eat(')')? { fail p.wrong("missing ), unterminated subpattern", p.tell() - start) }
+            return .Some(p.node(Rn.Look { back, neg, node }))
+        } else if c == '(' {
+            return .Some(p.condition(verbose, start)?)
+        } else if c == '>' {
+            capture = false
+            atomic = true
+        } else if c == '-' || flag_of(c) != 0 {
+            match p.read_flags(c)? {
+                .None => {
+                    if !first { fail p.wrong("global flags not at the start of the expression", p.tell() - start) }
+                    verbose = p.flags & F_X != 0
+                    return .None
+                }
+                .Some(f) => {
+                    add = f.0
+                    del = f.1
+                    capture = false
+                }
+            }
+        } else {
+            fail p.wrong("unknown extension ?${unit_text(u)}", unit_len(u) + 1)
+        }
+    }
+    let id: u64 = 0
+    if capture {
+        id = p.groups.len()
+        p.groups.push(GroupInfo { closed: false, w: Width { lo: 0, hi: 0 } })
+        if name.len() > 0 {
+            let n = chars_text(name)
+            if p.named(n) is .Some(old) {
+                fail p.wrong("redefinition of group name ${chars_repr(name)} as group $id; was group $old", name.len() + 1)
+            }
+            p.names.push(Name { name: move n, id })
+        }
+    }
+    let inner = (verbose || add & F_X != 0) && del & F_X == 0
+    let node = p.alternatives(inner, false)?
+    if !p.eat(')')? { fail p.wrong("missing ), unterminated subpattern", p.tell() - start) }
+    if capture { p.groups[id] = GroupInfo { closed: true, w: p.width(node) } }
+    if atomic { return .Some(p.node(Rn.Atomic { node })) }
+    .Some(p.node(Rn.Group { id, add, del, node }))
+}
+
+priv fn zeros(name: [u32]) -> u64 {
+    let n: u64 = 0
+    while n < name.len() && name[n] == '0' { n += 1 }
+    n
+}
+
+/// (?(1)yes|no), from after "(?(".
+priv fn RegexParser.condition(mut p: RegexParser, verbose: bool, start: u64) -> u64 fails { BadPattern } {
+    let name = p.until(')', "group name")?
+    let number = true
+    for c in name { if c < '0' || c > '9' { number = false } }
+    let id: u64 = 0
+    if number {
+        id = digits_value(name, 10)
+        if id == 0 { fail p.wrong("bad group number", name.len() + 1) }
+        if id >= 1_073_741_823 { fail p.wrong("invalid group reference ${chars_text(name[zeros(name)..name.len()])}", name.len() + 1) }
+        p.asked.push((id, p.tell() - name.len() - 1))
+    } else {
+        p.check_name(name)?
+        id = p.named(chars_text(name)) ?? 0
+        if id == 0 { fail p.wrong("unknown group name ${chars_repr(name)}", name.len() + 1) }
+    }
+    p.check_behind(id)?
+    if id < p.groups.len() && !p.groups[id].closed { p.inside = true }
+    p.depth += 1
+    if p.depth > MAX_GROUP_DEPTH { fail BadPattern { msg: "maximum recursion depth exceeded" } }
+    let yes = p.sequence(verbose, false)?
+    let no = yes
+    let two = p.eat('|')?
+    if two {
+        no = p.sequence(verbose, false)?
+        if p.sees('|') { fail p.wrong("conditional backref with more than two branches", 0) }
+    }
+    p.depth -= 1
+    if !p.eat(')')? { fail p.wrong("missing ), unterminated subpattern", p.tell() - start) }
+    p.node(Rn.Cond { id, yes, no, two })
+}
+
+priv fn cap_add(a: u64, b: u64) -> u64 { std.num.min(a + b, MAX_WIDTH) }
+
+priv fn cap_mul(a: u64, b: u64) -> u64 { if a.mul_hi(b) > 0 { MAX_WIDTH } else { std.num.min(a.wrapping_mul(b), MAX_WIDTH) } }
+
+/// The least and most characters a node can match.
+pub fn RegexParser.width(p: RegexParser, n: u64) -> Width {
+    match p.nodes[n] {
+        .Nothing | .Never => Width { lo: 0, hi: 0 }
+        .Place { .. } | .Look { .. } => Width { lo: 0, hi: 0 }
+        .Char { .. } | .Any | .Set { .. } => Width { lo: 1, hi: 1 }
+        .Seq { from, count } => {
+            let w = Width { lo: 0, hi: 0 }
+            for i in from..from + count {
+                let x = p.width(p.kids[i])
+                w = Width { lo: cap_add(w.lo, x.lo), hi: cap_add(w.hi, x.hi) }
+            }
+            w
+        }
+        .Alt { from, count } => {
+            let w = Width { lo: MAX_WIDTH, hi: 0 }
+            for i in from..from + count {
+                let x = p.width(p.kids[i])
+                w = Width { lo: std.num.min(w.lo, x.lo), hi: std.num.max(w.hi, x.hi) }
+            }
+            w
+        }
+        .Repeat { node, min, max, .. } => {
+            let x = p.width(node)
+            Width { lo: cap_mul(x.lo, min), hi: if max == MANY && x.hi > 0 { MAX_WIDTH } else { cap_mul(x.hi, max) } }
+        }
+        .Group { node, .. } => p.width(node)
+        .Atomic { node } => p.width(node)
+        .Ref { id } => p.groups[id].w
+        .Cond { yes, no, two, .. } => {
+            let a = p.width(yes)
+            if two {
+                let b = p.width(no)
+                Width { lo: std.num.min(a.lo, b.lo), hi: std.num.max(a.hi, b.hi) }
+            } else {
+                Width { lo: 0, hi: a.hi }
+            }
+        }
+    }
+}
+
+/// Reads a whole pattern; returns the parser, which holds the tree, and its root.
+pub fn RegexParser.read(pattern: [u8]) -> (RegexParser, u64) fails { BadPattern } {
+    let src: Vec<u32> = []
+    let i: u64 = 0
+    while i < pattern.len() {
+        let ch = char_at(pattern, i)
+        src.push(ch.c)
+        i += ch.len
+    }
+    let p = RegexParser {
+        src, index: 0, next: Unit { end: true, esc: false, c: 0 }, nodes: [], kids: [], items: [], flags: 0,
+        groups: [GroupInfo { closed: false, w: Width { lo: 0, hi: 0 } }], names: [], behind: .None, asked: [], inside: false, depth: 0,
+    }
+    p.advance()?
+    let root = p.alternatives(false, true)?
+    if p.flags & F_A == 0 { p.flags = p.flags | F_U } else if p.flags & F_U != 0 { fail BadPattern { msg: "ASCII and UNICODE flags are incompatible" } }
+    if !p.next.end { fail p.wrong("unbalanced parenthesis", 0) }
+    for a in p.asked { if a.0 >= p.groups.len() { fail p.wrong_at("invalid group reference ${a.0}", a.1) } }
+    // In Python such a condition can see the end of the group from an attempt that was given up.
+    if p.inside { fail BadPattern { msg: "a condition on a group inside that group is not supported by this version" } }
+    (p, root)
+}
