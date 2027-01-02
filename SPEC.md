@@ -22,7 +22,8 @@ grouping) but print as written. Results follow the usual decimal rules: `+ -` ke
 larger scale (`0.10 + 0.2 = 0.30`), and `*` adds the scales (`0.07 * 100 = 7.00`).
 Negative zero becomes zero.
 
-**Input decoding.** Each non-blank line is one JSON text. Every JSON number (`42`,
+**Input decoding.** Each non-blank line is one JSON text. Blank means JSON's own white space (space, tab, CR), so a
+line with, say, only a no-break space is an error. Every JSON number (`42`,
 `19.99`, `1.0`, `1e18`, `1e+21`) decodes exactly to the decimal it denotes. `NaN` and
 `Infinity` are rejected. Duplicate object keys: the last one wins. There is no digit cap.
 One guard exists, and it is not a precision limit: a number written **in exponent
@@ -218,9 +219,10 @@ checked by `tests/fuzz.py` and by `tests/test_audit.py`. The edges that once lea
 covered by name:
 - expressions nested more than 64 levels deep are a parse error;
 - values nested deeper than the host can recurse are a runtime error;
+- a program of more than 5,000 stages is a parse error;
 - running out of memory is reported, not dumped.
 
-**Text.** Input and program files are UTF-8, decoded strictly whatever the locale says.
+**Text.** Input, program files and the program argument are UTF-8, decoded strictly whatever the locale says.
 Invalid UTF-8 is **E** and names the line. A lone surrogate written as a JSON escape
 (`"\ud800"`) is valid JSON. It is kept, and printed back as the same escape. Output is
 always valid UTF-8.
