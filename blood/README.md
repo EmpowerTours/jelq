@@ -80,7 +80,8 @@ earlier build of the same day; one more run on this version gave the same times 
 | price times quantity, by shop | jq | 3.94 | 3 MB | **wrong** |
 | price times quantity, by shop | jaq | 2.22 | 90 MB | **wrong** |
 
-It isn't faster at everything: dividing numbers of millions of digits takes about twice as long as in Python.
+It isn't faster at everything: dividing numbers of millions of digits takes about twice as long as in Python, and so does gluing
+thousands of records into one text of tens of megabytes (51 seconds against 20 for 60 MB).
 
 ## Known differences from jelq.py
 

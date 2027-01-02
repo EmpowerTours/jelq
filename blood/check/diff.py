@@ -75,11 +75,16 @@ def verdict(a, b, args, data):
         return "known"
     if b"is not supported by this version" in b[1] and b[2] == 2:
         return "known"
-    # jelq.py 0.3.0 takes any white space of Unicode for a blank; the Blood version only JSON's own.
-    if b[2] == 1 and a[0].startswith(b[0]) and (m := re.match(rb"jelq: input line (\d+): invalid input", b[1])):
-        line = data.split(b"\n")[int(m[1]) - 1].decode("utf-8", "replace").strip(" \t\r")
+    # jelq.py 0.3.0 takes any white space of Unicode for a blank; the Blood version only JSON's own. With that line
+    # broken for both, jelq.py has to write the same before it stops.
+    if b[2] == 1 and (m := re.match(rb"jelq: input line (\d+): invalid input", b[1])):
+        lines = data.split(b"\n")
+        k = int(m[1]) - 1
+        line = lines[k].decode("utf-8", "replace").strip(" \t\r")
         if line != line.strip():
-            return "known"
+            c = reference(args, b"\n".join([*lines[:k], b"?"]))
+            if c[0] == b[0] and c[2] == 1:
+                return "known"
     # A slip in Python's own re: a search that starts with (?a:\\W) or the like looks for its first character
     # without the "a". re.match gets it right, and so must the Blood version.
     if a[2] == b[2] == 0 and not b[1] and b[0] == by_match(args[-1], data):
