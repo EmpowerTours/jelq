@@ -230,6 +230,9 @@ def test_own_patterns_that_once_differed():
         "(?<=a*){0}b": ["b"],
         "(?:(?<=a*)b){0}": ["b"],
         "(?(007)a)": ["a"],
+        "^a{}$": ["a{}", "ab}", "a"],
+        "(?i)^(.)\\1$": ["\u00e9\u00c9", "k\u212a", "\u03c3\u03a3", "\u03c3\u03c2", "\u00dfs", "aA", "a1"],
+        "(?ia)^(.)\\1$": ["\u00e9\u00c9", "k\u212a", "aA", "@`"],
         "^(a|aa)+\\1" + "b" * 50 + "$": ["a" * 45],
     }.items():
         args = ["--", f"test(., {json.dumps(pattern)})"]
@@ -291,6 +294,16 @@ def test_own_only_json_white_space_is_blank():
         for line in (odd, odd + "2", "2" + odd):
             p = real_run([BINARY, "sum(.)"], input=f"1\n{line}\n".encode(), capture_output=True, check=False)
             assert p.returncode == 1 and p.stderr.startswith(b"jelq: input line 2: invalid input"), (line, p)
+
+
+def test_own_line_numbers_with_blank_lines_first():
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d, "in")
+        for data, line in ((b"\n?\n", 2), (b"\n\n1\n?", 4), (b"?", 1), (b"1\n\n?\n", 3)):
+            f.write_bytes(data)
+            for args in ([str(f)], []):
+                p = real_run([BINARY, ".", *args], input=data, capture_output=True, check=False)
+                assert p.returncode == 1 and b"input line %d: " % line in p.stderr, (data, args, p)
 
 
 def test_own_growing_accumulators():
@@ -381,6 +394,97 @@ def test_own_patterns_that_hang_python_finish():
         )
         assert p.stdout == want, (pattern, p)
         assert time.perf_counter() - t < 10
+
+
+def test_own_input_that_is_not_there_yet():
+    """Whoever shares the pipe may have left it in non-blocking mode: nothing to read yet is not the end."""
+    r, w = os.pipe()
+    os.set_blocking(r, False)
+    p = real_popen([BINARY, "sum(.)"], stdin=r, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    os.close(r)
+    for part in (b"1\n2", b"00\n", b"", b"1000\n38"):
+        time.sleep(0.12)
+        os.write(w, part)
+    os.close(w)
+    out, err = p.communicate(timeout=10)
+    assert (p.returncode, out, err) == (0, b"1239\n", b"")
+
+
+def test_own_limits():
+    """The limits that the README gives, and that what is past them is refused and not cut short."""
+    deep = lambda a, b, n: (a * n + "1" + b * n).encode()
+    for a, b in (("[", "]"), ('{"a":', "}")):
+        for prog, most, says in (
+            (".", 995, b"output nested too deeply"),
+            ("count by . |> .value", 996, b"value nested too deeply"),
+            (". == .", 996, b"value nested too deeply"),
+            (". != .", 996, b"value nested too deeply"),
+            ("type(.)", 9994, b"input nested too deeply"),
+        ):
+            p, q = (
+                real_run([BINARY, prog], input=deep(a, b, n), capture_output=True, check=False)
+                for n in (most, most + 1)
+            )
+            assert (p.returncode, p.stderr) == (0, b""), (a, prog, p)
+            assert q.returncode == 1 and q.stdout == b"" and says in q.stderr, (a, prog, q)
+    for start in (
+        "shift(1, 10000)",
+        "shift(1, -10000)",
+        "shift(0, -10000)",
+    ):  # too long to write: an error, not 10^14 zeros
+        p = real_run([BINARY, f"acc $acc * $acc with {start}"], input=b"1\n" * 30, capture_output=True, check=False)
+        assert (p.returncode, p.stdout) == (1, b"") and p.stderr.startswith(b"jelq: out of memory"), (start, p)
+    for start in ("shift(1, 10000)", "shift(1, -10000)"):
+        p = real_run(
+            [BINARY, f"scan $acc * $acc with {start} |> . > 0"], input=b"1\n" * 60, capture_output=True, check=False
+        )
+        assert p.returncode == 1 and p.stdout == b"true\n" * 46 and b"input line 47: " in p.stderr, p
+    p = real_run(
+        [BINARY, "fromdate(.)"],
+        input=b'"2024-01-01T00:00:00.' + b"1" * 30 + b'+24:00"',
+        capture_output=True,
+        check=False,
+    )
+    assert p.stderr.endswith(b"offset '+24:00' in '2024-01-01T00:00:00." + b"1" * 20 + b"'\n"), p
+
+
+def test_own_program_files():
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d, "p.jelq")
+        for text, want in (
+            (b"# a sum\nsum(.)\n", (0, b"3\n", b"")),
+            (b"", None),
+            (b"# nothing\n", None),
+            (b"\xef\xbb\xbfsum(.)", None),
+            (b"sum(.) # \xe9", (2, b"", b"not valid UTF-8 (byte 10)")),
+            (b"\xf0\x9f\x98", (2, b"", b"not valid UTF-8 (byte 1)")),
+        ):
+            f.write_bytes(text)
+            p = real_run([BINARY, "-f", str(f)], input=b"1\n2\n", capture_output=True, check=False)
+            if want is None:
+                q = real_run([sys.executable, SCRIPT, "-f", str(f)], input=b"1\n2\n", capture_output=True, check=False)
+                assert (p.returncode, p.stdout, p.stderr) == (q.returncode, q.stdout, q.stderr), (text, p, q)
+            else:
+                assert (p.returncode, p.stdout) == want[:2] and want[2] in p.stderr, (text, p)
+
+
+def test_own_patterns_that_would_take_hours_are_given_up():
+    """Only what can't be remembered is left to run plainly, and that ends in an error: never in a wrong answer."""
+    runs = []
+    for pattern, text in (
+        (r"^(?:(a)|a|aa)+\1?(?(1)b|c)$", "a" * 200),
+        (r"^(a|aa)+\1b$", "a" * 200),
+    ):
+        args = [BINARY, "--", f"test(.s, {json.dumps(pattern)}) |> count by ."]
+        data = b'{"s":"b"}\n' + json.dumps({"s": text}).encode()
+        runs.append(real_popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+        runs[-1].stdin.write(data)
+        runs[-1].stdin.close()
+        runs[-1].stdin = None
+    for p in runs:
+        out, err = p.communicate(timeout=120)
+        assert (p.returncode, out) == (1, b""), (p.args, out, err)
+        assert err.startswith(b"jelq: input line 2: test() gave up: this pattern takes too long on this text"), err
 
 
 def main():

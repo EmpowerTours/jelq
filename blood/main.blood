@@ -102,12 +102,27 @@ priv fn Runner.last_line(mut r: Runner, buf: std.bytes.Bytes) needs { std.sys.St
     if buf.len() > 0 && !r.done() { r.line(buf)? }
 }
 
-priv fn Runner.read_stdin(mut r: Runner) needs { std.sys.Stdio } fails { Bad, std.sys.IoError, Gone } {
+/// Reads what there is. When whoever started us left the pipe in non-blocking mode, "nothing yet" is an error there,
+/// and not the end: it is tried again until something comes.
+priv fn read_stdin(mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let pause: i64 = 1
+    while true {
+        return std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { kind, path } => {
+            if !(kind is .WouldBlock) { fail std.sys.IoError { kind, path } }
+            std.sys.Clock.sleep(std.time.millis(pause))
+            pause = std.num.min(pause * 2, 50)
+            continue
+        } }
+    }
+    0
+}
+
+priv fn Runner.read_stdin(mut r: Runner) needs { std.sys.Stdio, std.sys.Clock } fails { Bad, std.sys.IoError, Gone } {
     let buf = std.bytes.Bytes.with_capacity(1 << 17)
     let looked: u64 = 0
     while !r.done() {
         r.flush()?
-        if std.sys.Stdio.read_in(mut buf)? == 0 { break }
+        if read_stdin(mut buf)? == 0 { break }
         r.lines(mut buf, mut looked)?
     }
     r.last_line(buf)?
@@ -138,7 +153,7 @@ priv fn read_all(path: [u8], mut into: std.bytes.Bytes) needs { std.sys.Fs } fai
     while std.sys.Fs.read_some(fd, mut into)? > 0 {}
 }
 
-priv fn run(move p: Program, move h: Heap, files: Vec<std.bytes.Bytes>, first: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+priv fn run(move p: Program, move h: Heap, files: Vec<std.bytes.Bytes>, first: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let r = Runner.new(move p, move h) catch { std.sys.IoError { kind, .. } => {
         say(os_text(kind, .None))
         return 1

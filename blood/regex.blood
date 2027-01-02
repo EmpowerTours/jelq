@@ -44,6 +44,10 @@ const MAX_PROG: u64 = 2_000_000
 
 const MAX_MEMO_BITS: u64 = 8_000_000_000
 
+/// A run without that memory is given up after this many steps, a quarter of a minute or so, and a thousand more for each
+/// byte of the text: a pattern can ask for more steps than there are seconds in a year.
+const MAX_STEPS: u64 = 5_000_000_000
+
 struct Builder {
     prog: Vec<Op>
     items: Vec<Item>
@@ -603,18 +607,22 @@ priv fn Regex.inner(r: Regex, s: [u8], pc0: u64, end: u64, pos0: u64, mut slots:
     got
 }
 
-/// Does the pattern match anywhere in s?
-pub fn Regex.search(r: Regex, s: [u8]) -> bool {
+/// Does the pattern match anywhere in s? None when it took too long to find out.
+pub fn Regex.search(r: Regex, s: [u8]) -> Option<bool> {
     let slots: Vec<u64> = Vec.filled(r.slots, UNSET)
     let none: Vec<u64> = []
-    let st = Run { steps: if r.refs { std.u64.MAX } else { (s.len() + 64) * 64 }, tired: false, deep: false, log: [], base: 0, lost: false }
-    if r.search_with(s, mut slots, mut st, mut none, false) { return true }
-    if !st.tired { return false }
-    let again = Run { steps: std.u64.MAX, tired: false, deep: false, log: [], base: 0, lost: false }
+    let most = MAX_STEPS + s.len() * 1000
+    let st = Run { steps: if r.refs { most } else { (s.len() + 64) * 64 }, tired: false, deep: false, log: [], base: 0, lost: false }
+    if r.search_with(s, mut slots, mut st, mut none, false) { return .Some(true) }
+    if !st.tired { return .Some(false) }
+    if r.refs { return .None }
     // The memory of what failed must itself fit in memory; past that it is a plain run, like Python's.
-    if r.prog.len() * (s.len() + 1) > MAX_MEMO_BITS { return r.search_with(s, mut slots, mut again, mut none, false) }
-    let seen: Vec<u64> = Vec.filled((r.prog.len() * (s.len() + 1)) / 64 + 1, 0)
-    r.search_with(s, mut slots, mut again, mut seen, true)
+    let bits = r.prog.len() * (s.len() + 1)
+    let memo = bits <= MAX_MEMO_BITS
+    let again = Run { steps: if memo { std.u64.MAX } else { most }, tired: false, deep: false, log: [], base: 0, lost: false }
+    let seen: Vec<u64> = Vec.filled(if memo { bits / 64 + 1 } else { 0 }, 0)
+    let found = r.search_with(s, mut slots, mut again, mut seen, memo)
+    if again.tired { .None } else { .Some(found) }
 }
 
 priv fn Regex.search_with(r: Regex, s: [u8], mut slots: Vec<u64>, mut st: Run, mut seen: Vec<u64>, memo: bool) -> bool {

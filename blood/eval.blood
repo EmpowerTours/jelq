@@ -175,7 +175,10 @@ pub fn Program.eval(p: Program, mut h: Heap, i: u64, v: Val, a: Val) -> Val fail
         .Test { a: e, rx } => {
             let x = p.eval(mut h, e, v, a)?
             h.need_str(x, "test()")?
-            boolean(p.rx[rx].search(h.text(x)))
+            match p.rx[rx].search(h.text(x)) {
+                .Some(found) => boolean(found)
+                .None => fail h.stop("test() gave up: this pattern takes too long on this text (see SPEC.md §5b)")
+            }
         }
         .Call { f, from } => {
             let x = p.eval(mut h, p.kids[from], v, a)?
