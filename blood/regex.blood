@@ -144,10 +144,7 @@ priv fn Builder.build(mut b: Builder, p: RegexParser, n: u64, flags: u32) fails 
         .Look { back, neg, node } => {
             let width: u64 = 0
             if back {
-                let w = p.width(node)
-                if w.lo > MANY { fail BadPattern { msg: "looks too much behind" } }
-                if w.lo != w.hi { fail BadPattern { msg: "look-behind requires fixed-width pattern" } }
-                width = w.lo
+                width = p.width_behind(node)?
             }
             let a = b.emit(Op.Fail)?
             b.build(p, node, flags)?
@@ -167,6 +164,31 @@ priv fn Builder.build(mut b: Builder, p: RegexParser, n: u64, flags: u32) fails 
                 b.prog[a] = Op.IfSet { id, no: b.prog.len() }
             }
         }
+    }
+}
+
+/// How far back a lookbehind starts.
+priv fn RegexParser.width_behind(p: RegexParser, node: u64) -> u64 fails { BadPattern } {
+    let w = p.width(node)
+    if w.lo > MANY { fail BadPattern { msg: "looks too much behind" } }
+    if w.lo != w.hi { fail BadPattern { msg: "look-behind requires fixed-width pattern" } }
+    w.lo
+}
+
+/// Finds the fault that building a part would find, for a part that isn't built.
+priv fn RegexParser.check_behinds(p: RegexParser, n: u64) fails { BadPattern } {
+    match p.nodes[n] {
+        .Look { back, node, .. } => {
+            if back { let _ = p.width_behind(node)? }
+            p.check_behinds(node)?
+        }
+        .Seq { from, count } | .Alt { from, count } => for i in from..from + count { p.check_behinds(p.kids[i])? }
+        .Repeat { node, .. } | .Group { node, .. } | .Atomic { node } => p.check_behinds(node)?
+        .Cond { yes, no, two, .. } => {
+            p.check_behinds(yes)?
+            if two { p.check_behinds(no)? }
+        }
+        _ => {}
     }
 }
 
@@ -194,9 +216,7 @@ priv fn Builder.repeat(mut b: Builder, p: RegexParser, node: u64, min: u64, max:
     let size0 = b.prog.len()
     if max == 0 {
         // Never runs, but what is wrong in it is still wrong.
-        b.build(p, node, flags)?
-        b.prog.truncate(size0)
-        return
+        return p.check_behinds(node)?
     }
     for i in 0..min {
         b.round(p, node, own, flags)?
@@ -279,6 +299,12 @@ struct Run {
     steps: u64
     /// The plain run was too long.
     tired: bool
+    /// In a group that is a run of its own: what was marked in `seen` since it began, which is in `log` from `base`
+    /// on. `lost` when that grew too long to keep.
+    deep: bool
+    log: Vec<u64>
+    base: u64
+    lost: bool
 }
 
 priv fn is_class(c: u32, class: Class, ascii: bool) -> bool {
@@ -430,6 +456,14 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
                         ok = false
                     } else {
                         seen[bit / 64] = seen[bit / 64] | (1u64 << (bit % 64))
+                        if st.deep && !st.lost {
+                            if st.log.len() - st.base > seen.len() {
+                                st.lost = true
+                                st.log.truncate(st.base)
+                            } else {
+                                st.log.push(bit)
+                            }
+                        }
                     }
                 }
                 if ok {
@@ -487,21 +521,17 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
                 let hit = false
                 if room {
                     let old: Vec<u64> = if neg && r.refs { slots.clone() } else { [] }
-                    // What fails in here at some place fails there every time. After a match that isn't known.
-                    let fresh: Vec<u64> = if memo { seen.clone() } else { [] }
                     let before: Vec<u64> = if !neg && r.refs { slots.clone() } else { [] }
-                    hit = r.run(s, pc + 1, at, mut slots, mut st, mut fresh, memo).is_some()
+                    hit = r.inner(s, pc + 1, end, at, mut slots, mut st, mut seen, memo).is_some()
                     if st.tired { return .None }
-                    if memo && !hit { seen = move fresh }
                     if neg && r.refs { slots = move old }
                     if !neg && r.refs { for k in 0..slots.len() { if slots[k] != before[k] { stack.push(Back { pc: 0, pos: before[k], undo: k + 1 }) } } }
                 }
                 if hit != neg { pc = end } else { ok = false }
             }
             .Atomic { end } => {
-                let fresh: Vec<u64> = if memo { seen.clone() } else { [] }
                 let before: Vec<u64> = if r.refs { slots.clone() } else { [] }
-                let got = r.run(s, pc + 1, i, mut slots, mut st, mut fresh, memo)
+                let got = r.inner(s, pc + 1, end, i, mut slots, mut st, mut seen, memo)
                 if st.tired { return .None }
                 if r.refs { for k in 0..slots.len() { if slots[k] != before[k] { stack.push(Back { pc: 0, pos: before[k], undo: k + 1 }) } } }
                 match got {
@@ -509,10 +539,7 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
                         i = e
                         pc = end
                     }
-                    .None => {
-                        if memo { seen = move fresh }
-                        ok = false
-                    }
+                    .None => ok = false
                 }
             }
         }
@@ -536,14 +563,54 @@ priv fn Regex.run(r: Regex, s: [u8], pc0: u64, pos0: u64, mut slots: Vec<u64>, m
     .None
 }
 
+/// The run of a lookaround or an atomic group, which is the steps from pc0 up to end.
+priv fn Regex.inner(r: Regex, s: [u8], pc0: u64, end: u64, pos0: u64, mut slots: Vec<u64>, mut st: Run, mut seen: Vec<u64>, memo: bool) -> Option<u64> {
+    if !memo { return r.run(s, pc0, pos0, mut slots, mut st, mut seen, false) }
+    let deep = st.deep
+    let base = st.base
+    let lost = st.lost
+    st.deep = true
+    st.base = st.log.len()
+    st.lost = false
+    let got = r.run(s, pc0, pos0, mut slots, mut st, mut seen, true)
+    // What fails in here at some place fails there every time, so after a failure the marks stay. After a match
+    // it isn't known which of them failed.
+    if got.is_some() {
+        if st.lost {
+            let bit = pc0 * (s.len() + 1)
+            let stop = end * (s.len() + 1)
+            while bit < stop {
+                if bit % 64 == 0 && bit + 64 <= stop {
+                    seen[bit / 64] = 0
+                    bit += 64
+                } else {
+                    seen[bit / 64] = seen[bit / 64] & ~(1u64 << (bit % 64))
+                    bit += 1
+                }
+            }
+        } else {
+            for k in st.base..st.log.len() {
+                let bit = st.log[k]
+                seen[bit / 64] = seen[bit / 64] & ~(1u64 << (bit % 64))
+            }
+        }
+    }
+    st.log.truncate(st.base)
+    st.deep = deep
+    st.base = base
+    st.lost = lost
+    // The marks of a match are gone, and those of a failure are true for good: the group around this one needs neither.
+    got
+}
+
 /// Does the pattern match anywhere in s?
 pub fn Regex.search(r: Regex, s: [u8]) -> bool {
     let slots: Vec<u64> = Vec.filled(r.slots, UNSET)
     let none: Vec<u64> = []
-    let st = Run { steps: if r.refs { std.u64.MAX } else { (s.len() + 64) * 64 }, tired: false }
+    let st = Run { steps: if r.refs { std.u64.MAX } else { (s.len() + 64) * 64 }, tired: false, deep: false, log: [], base: 0, lost: false }
     if r.search_with(s, mut slots, mut st, mut none, false) { return true }
     if !st.tired { return false }
-    let again = Run { steps: std.u64.MAX, tired: false }
+    let again = Run { steps: std.u64.MAX, tired: false, deep: false, log: [], base: 0, lost: false }
     // The memory of what failed must itself fit in memory; past that it is a plain run, like Python's.
     if r.prog.len() * (s.len() + 1) > MAX_MEMO_BITS { return r.search_with(s, mut slots, mut again, mut none, false) }
     let seen: Vec<u64> = Vec.filled((r.prog.len() * (s.len() + 1)) / 64 + 1, 0)

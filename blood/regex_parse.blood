@@ -371,9 +371,40 @@ priv fn RegexParser.alternatives(mut p: RegexParser, verbose0: bool, top: bool) 
     }
     p.depth -= 1
     if parts.len() == 1 { return parts[0] }
+    // Like Python, a choice between single characters is one set: no second way to match the same text.
+    let single = true
+    for x in parts { if !p.is_single(x) { single = false } }
+    if single {
+        let from = p.items.len()
+        for x in parts {
+            match p.nodes[p.bare(x)] {
+                .Char { c, .. } => p.items.push(Item.One { c })
+                .Set { from: f, count, .. } => for k in f..f + count {
+                    let it = p.items[k]
+                    p.items.push(it)
+                }
+                _ => {}
+            }
+        }
+        return p.node(Rn.Set { from, count: p.items.len() - from, neg: false })
+    }
     let from = p.kids.len()
     for x in parts { p.kids.push(x) }
     p.node(Rn.Alt { from, count: parts.len() })
+}
+
+/// What is inside (?:...) without flags, or the node itself.
+priv fn RegexParser.bare(p: RegexParser, n: u64) -> u64 {
+    let x = n
+    while p.nodes[x] is .Group { id, add, del, node } && id == 0 && add == 0 && del == 0 { x = node }
+    x
+}
+
+priv fn RegexParser.is_single(p: RegexParser, n: u64) -> bool {
+    match p.nodes[p.bare(n)] {
+        .Char { neg, .. } | .Set { neg, .. } => !neg
+        _ => false
+    }
 }
 
 priv fn RegexParser.finish_sequence(mut p: RegexParser, seq: [u64]) -> u64 {

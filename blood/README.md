@@ -34,19 +34,20 @@ On 1 January 2027, with Python 3.13.18, against jelq.py at commit 655f55c:
 - **Patterns:** some rare patterns of `test()` did answer wrong in earlier versions, which could put a wrong record in a total: loops
   whose rounds can't be taken back (`{2}+`), atomic groups around loops that can match nothing, lazy loops over nothing, and sets that
   reach past U+FFFF without case. They are fixed, and `check/diff.py` has kinds of programs that find each of them ("loops", "nest", "sets").
-- **Random programs:** 219,968 on this version: 219,631 the same, 337 known differences (below), nothing else. About two thirds
+  A second review of the patterns alone, with 3.7 million of them, then found no wrong answer, and two kinds that were slow, since fixed.
+- **Random programs:** 219,963 on this version: 219,607 the same, 356 known differences (below), nothing else. About two thirds
   ran clean; the others are programs that should fail, compared by message and exit code. Earlier builds went through about
   a million more.
 - **Numbers of thousands of digits:** 2,000 programs, 0 different.
-- **Hard patterns:** 2,478 programs, 0 unexpected differences. Another 22 couldn't be compared, because jelq.py took over a second.
-- **Jelq's own tests, plus ours for streaming, memory and arguments:** 71 of 71 passed. 10 more were skipped because they look inside
+- **Hard patterns:** 2,467 programs, 0 unexpected differences. Another 33 couldn't be compared, because jelq.py took over a second.
+- **Jelq's own tests, plus ours for streaming, memory and arguments:** 72 of 72 passed. 10 more were skipped because they look inside
   Python or at the repository.
 - **Real data:** Jelq's case study of 2,100 Monad deposits, 3 programs, same output.
 - **Size:** 450,000,000 records (4.5 GB) through one `sum`, in 31 seconds, to the last digit.
 - **Broken and cut input, missing files, full disks, wrong options, readers that stop:** 73 commands, the same as jelq.py apart from what is below.
 
 Speed, on a 4-core cloud machine (Intel Xeon), 1,000,000 records a job, median of 3, with jq 1.7 and jaq 3.3.0. It was measured on an
-earlier build of the same day; one more run on this version gave the same times to within 0.03 s. "Wrong" means the total isn't exact.
+earlier build of the same day; one more run on this version gave the same times to within 0.02 s. "Wrong" means the total isn't exact.
 
 | Job | Tool | Seconds | Peak memory | Answer |
 |---|---|---|---|---|
@@ -91,8 +92,8 @@ None of these gives another amount. In most of them this version stops or refuse
   A result whose exponent passes 900,000,000,000,000,000 stops with "exponent out of range"; Python's own limit is a little higher, and
   a zero never reaches it there. It takes some 47 squarings in a row.
 - **Results too big for Python's memory but not for this version's**, like `. / .` of a number with ten trillion digits, are given here.
-- **`test()` with a pattern that starts with `(?a:`**: Python's `re.search` can miss a match there, a slip in Python.
-  This version finds it.
+- **`test()` with a pattern that starts with flags of its own for letters**, `(?a:...)` or `(?u:...)`, like `(?a)(?u:\w)` on "é": Python's
+  `re.search` can miss a match there, a slip in Python (`re.match` finds it). This version finds it.
 - **An accumulator that refers to itself twice**, like `acc [$acc, $acc]`: jelq.py shares the two halves, this version
   copies them, so it runs out of memory after about 30 records.
 - **Warnings:** Python prints a FutureWarning or DeprecationWarning for some odd patterns. This version doesn't.
@@ -100,8 +101,8 @@ None of these gives another amount. In most of them this version stops or refuse
   without an error. jelq.py stops with a traceback.
 - **`--version`** says `jelq-blood`.
 
-Some patterns can still take very long on hostile text, as SPEC.md §5b says: those with back-references, conditions or
-atomic groups. Other patterns can't here, even ones that hang Python, like `(a+)+$`, unless the text is enormous: the memory of what
+Some patterns can still take very long on hostile text, as SPEC.md §5b says: those with back-references or conditions,
+and atomic groups next to loops that can match nothing. Other patterns can't here, even ones that hang Python, like `(a+)+$`, unless the text is enormous: the memory of what
 failed stops at 1 GB (steps in the pattern times bytes in the text, past 8 billion), and beyond that it is a plain run, like Python's.
 
 ## How it is made

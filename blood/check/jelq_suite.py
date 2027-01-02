@@ -7,6 +7,7 @@ Usage: python3 check/jelq_suite.py JELQ_REPO BINARY
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -227,6 +228,28 @@ def test_own_patterns_that_once_differed():
         p = real_run([BINARY, *args], input=data, capture_output=True, check=False, timeout=20)
         q = real_run([sys.executable, SCRIPT, *args], input=data, capture_output=True, check=False)
         assert (p.returncode, p.stdout, p.stderr) == (q.returncode, q.stdout, q.stderr), (pattern, p, q)
+
+
+def test_own_patterns_that_were_slow():
+    words = "|".join(f"w{i:03}" for i in range(40))
+    for pattern, text in (
+        ("[a-z]{1,64}(?=@)", "a" * 20_000),
+        ("a{0,1000}(?<=a)$", "a" * 2000 + "b"),
+        (f"^(?:(?!{words}).)*$", "ab " * 26_666),
+        ("(?:a|b){0,300}+c", "ab" * 2000),
+        ("^(['\"])(?:\\w|\\d|\\s)*\\1$", "'" + "1" * 200 + "!"),
+        ("^(a)?(?:a|b|a)*(?(1)!|x)$", "a" * 200),
+        ("(?:(?:x{1000}){0}c){1000}", "c" * 1000),
+    ):
+        p = real_run(
+            [BINARY, "--", f"test(., {json.dumps(pattern)})"],
+            input=json.dumps(text).encode(),
+            capture_output=True,
+            check=False,
+            timeout=3,
+        )
+        want = b"true\n" if re.search(pattern, text) else b"false\n"
+        assert (p.returncode, p.stdout) == (0, want), pattern
 
 
 def test_own_no_total_when_memory_runs_out():
