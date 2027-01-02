@@ -31,19 +31,27 @@ On 1 January 2027, with Python 3.13.18, against jelq.py at commit 655f55c:
 
 - **Amounts:** no wrong amount was found in any run, and a separate review that read the number code line by line against jelq.py, with
   some 90,000 runs of its own, found none.
+- **Against answers worked out separately:** a third evaluator, written from SPEC.md alone without looking at either version, with numbers of its
+  own on plain whole numbers, agreed with both on every amount, date and group: 345,000 programs over 7.6 million records on an earlier
+  build of the day, and 37,000 more on this one. So did every day from year 1 to 9999.
 - **Patterns:** some rare patterns of `test()` did answer wrong in earlier versions, which could put a wrong record in a total: loops
   whose rounds can't be taken back (`{2}+`), atomic groups around loops that can match nothing, lazy loops over nothing, and sets that
   reach past U+FFFF without case. They are fixed, and `check/diff.py` has kinds of programs that find each of them ("loops", "nest", "sets").
   A second review of the patterns alone, with 3.7 million of them, then found no wrong answer, and two kinds that were slow, since fixed.
-- **Random programs:** 219,963 on this version: 219,607 the same, 356 known differences (below), nothing else. About two thirds
+- **Random programs:** 239,980 on this version: 239,039 the same, 941 known differences (below), nothing else. About two thirds
   ran clean; the others are programs that should fail, compared by message and exit code. Earlier builds went through about
-  a million more.
+  a million and a half more.
 - **Numbers of thousands of digits:** 2,000 programs, 0 different.
-- **Hard patterns:** 2,467 programs, 0 unexpected differences. Another 33 couldn't be compared, because jelq.py took over a second.
-- **Jelq's own tests, plus ours for streaming, memory and arguments:** 72 of 72 passed. 10 more were skipped because they look inside
+- **Hard patterns:** 2,463 programs, 0 unexpected differences. Another 37 couldn't be compared, because jelq.py took over a second.
+- **Jelq's own tests, plus ours for streaming, memory and arguments:** 74 of 74 passed. 10 more were skipped because they look inside
   Python or at the repository.
 - **Real data:** Jelq's case study of 2,100 Monad deposits, 3 programs, same output.
-- **Size:** 450,000,000 records (4.5 GB) through one `sum`, in 31 seconds, to the last digit.
+- **Hostile input:** 820,000 damaged JSON texts, 100,000 damaged UTF-8 sequences, 590,000 damaged patterns and 475,000 damaged programs
+  on an earlier build of the day: each accepted or refused as it should be, without a crash.
+- **Size:** 600,000,000 records (6 GB) through one `sum`, to the last digit, and a single record of 2.3 GB.
+- **Memory errors:** 150,000 random programs on builds with Clang's address and undefined-behaviour checks: none.
+- **Faults:** memory limits from nothing to plenty, and failing reads, writes and allocations, some 1,200 runs: the right answer, or an error and a
+  status that isn't 0. 300 kills at random moments: only whole results, apart from the last one. 150 copies at once: all right.
 - **Broken and cut input, missing files, full disks, wrong options, readers that stop:** 73 commands, the same as jelq.py apart from what is below.
 
 Speed, on a 4-core cloud machine (Intel Xeon), 1,000,000 records a job, median of 3, with jq 1.7 and jaq 3.3.0. It was measured on an
@@ -95,14 +103,22 @@ None of these gives another amount. In most of them this version stops or refuse
 - **`test()` with a pattern that starts with flags of its own for letters**, `(?a:...)` or `(?u:...)`, like `(?a)(?u:\w)` on "é": Python's
   `re.search` can miss a match there, a slip in Python (`re.match` finds it). This version finds it.
 - **An accumulator that refers to itself twice**, like `acc [$acc, $acc]`: jelq.py shares the two halves, this version
-  copies them, so it runs out of memory after about 30 records.
+  copies them from time to time, so it runs out of memory after a few thousand records, or a few dozen with long ones.
+- **Blank lines:** a line of a no-break space, a form feed or another blank that isn't JSON's own (space, tab, CR) is an error here,
+  as is one of these beside a value. jelq.py 0.3.0 skips it without a word.
+- **A program argument that isn't UTF-8** is refused here, as SPEC.md §5 says of program files. jelq.py 0.3.0 runs it with something else in
+  place of the byte, and in a locale that isn't UTF-8 it misreads every letter outside ASCII.
+- **A pipe in non-blocking mode** as input, when nothing is there yet: this version stops with "Resource temporarily unavailable". jelq.py 0.3.0
+  takes it for the end of the input, so it can print the total of a part of the records.
+- **A file-size limit** (`ulimit -f`) ends this version by a signal (SIGXFSZ), with what was written until then in the file.
 - **Warnings:** Python prints a FutureWarning or DeprecationWarning for some odd patterns. This version doesn't.
 - **Closed input or output** (`<&-`, `>&-`): Blood puts /dev/null in its place, so this version reads nothing, or its results go nowhere,
   without an error. jelq.py stops with a traceback.
 - **`--version`** says `jelq-blood`.
 
 Some patterns can still take very long on hostile text, as SPEC.md §5b says: those with back-references or conditions,
-and atomic groups next to loops that can match nothing. Other patterns can't here, even ones that hang Python, like `(a+)+$`, unless the text is enormous: the memory of what
+and those that have both an atomic group (or a possessive loop) and a loop that can match nothing, anywhere in the pattern, like
+`^(?>x)(a+)+$(?:b?)*`. Other patterns can't here, even ones that hang Python, like `(a+)+$`, unless the text is enormous: the memory of what
 failed stops at 1 GB (steps in the pattern times bytes in the text, past 8 billion), and beyond that it is a plain run, like Python's.
 
 ## How it is made

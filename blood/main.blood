@@ -241,7 +241,11 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln(USAGE_SHORT)
                 return 2
             }
-            src = arg_text(args[i])
+            if utf8_fault(args[i]) is .Some(at) {
+                say("program is not valid UTF-8 (byte ${at + 1})")
+                return 2
+            }
+            src = args[i].view_of().to_vec()
             i += 1
         }
         let h = Heap.new()

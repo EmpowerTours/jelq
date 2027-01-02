@@ -13,11 +13,29 @@ struct FoldState {
     accs: Vec<Kept>
 }
 
+/// An accumulator that has its value on the heap: a fold, and one of its groups (or NO_GROUP).
+@derive(Copy)
+struct Place {
+    fold: u64
+    group: u64
+}
+
+const NO_GROUP: u64 = u64.MAX
+
+/// An accumulator longer than this stays on the heap between records. Copying it out and back for each one
+/// would make a growing list take time by the square of its length.
+const LONG: u64 = 4_096
+
 pub struct Runner {
     p: Program
     h: Heap
     /// The constants of the program end here; each record starts from it.
     base: Mark
+    /// The accumulators that are on the heap, all of them before `held`.
+    here: Vec<Place>
+    held: Mark
+    /// They are copied out, and the heap cleared, when it holds more than this.
+    room: u64
     folds: Vec<FoldState>
     /// Which fold state a stage has, and how many records a take() has passed on.
     slot: Vec<u64>
@@ -36,6 +54,8 @@ pub struct Gone {}
 /// Results wait in memory until this many bytes are there or the next record has to be waited for.
 const OUT_SIZE: u64 = 65_536
 
+const LEAST_ROOM: u64 = 262_144
+
 pub fn Runner.new(move p: Program, move h: Heap) -> Runner needs { std.sys.Random } fails { std.sys.IoError } {
     let folds: Vec<FoldState> = []
     let slot: Vec<u64> = []
@@ -47,7 +67,7 @@ pub fn Runner.new(move p: Program, move h: Heap) -> Runner needs { std.sys.Rando
             folds.push(FoldState { start: Kept.new(), acc: Kept.new(), index: std.SecureMap.new<Vec<u8>, ()>()?, keys: [], key_data: Blob.new(), accs: [] })
         }
     }
-    Runner { base: h.mark(), p: move p, h: move h, folds: move folds, slot: move slot, passed: move passed, closed: 0, lineno: 0, out: std.bytes.Bytes.new(), writing: false }
+    Runner { base: h.mark(), here: [], held: h.mark(), room: LEAST_ROOM, p: move p, h: move h, folds: move folds, slot: move slot, passed: move passed, closed: 0, lineno: 0, out: std.bytes.Bytes.new(), writing: false }
 }
 
 /// Starting values, last stage first, as the last stage is the one that asks first.
@@ -126,6 +146,56 @@ priv fn Runner.pair(mut r: Runner, key: Val, value: Val) -> Val {
     r.h.close(.Obj, at)
 }
 
+/// Keeps the next value of an accumulator.
+priv fn Runner.keep(mut r: Runner, at: Place, v: Val) {
+    let was = false
+    let stays = false
+    if at.group == NO_GROUP {
+        was = r.folds[at.fold].acc.here
+        stays = hold(mut r.folds[at.fold].acc, r.h, v)
+    } else {
+        was = r.folds[at.fold].accs[at.group].here
+        stays = hold(mut r.folds[at.fold].accs[at.group], r.h, v)
+    }
+    if !stays { return }
+    if !was { r.here.push(at) }
+    r.held = r.h.mark()
+}
+
+/// Whether the value stays where it is on the heap; otherwise it is copied out.
+priv fn hold(mut k: Kept, h: Heap, v: Val) -> bool {
+    if k.here || k.size() > LONG {
+        k.v = v
+        k.here = true
+        return true
+    }
+    k.save(h, v)
+    false
+}
+
+/// Releases what was put on the heap after `from` and isn't needed any more. Accumulators that stay there are
+/// copied out once what has gathered is twice as long as they are, so the copying adds up to a few times their length.
+priv fn Runner.settle(mut r: Runner, from: Mark) {
+    if r.here.len() == 0 { return r.h.release(from) }
+    if r.h.since(from) <= r.room { return r.h.release(from.or_later(r.held)) }
+    let size: u64 = 0
+    for i in 0..r.here.len() {
+        let at = r.here[i]
+        if at.group == NO_GROUP {
+            let v = r.folds[at.fold].acc.v
+            r.folds[at.fold].acc.save(r.h, v)
+            size += r.folds[at.fold].acc.size()
+        } else {
+            let v = r.folds[at.fold].accs[at.group].v
+            r.folds[at.fold].accs[at.group].save(r.h, v)
+            size += r.folds[at.fold].accs[at.group].size()
+        }
+    }
+    r.here.clear()
+    r.room = std.num.max(LEAST_ROOM, size * 2)
+    r.h.release(from)
+}
+
 /// Sends a value through the stages from `from` on.
 priv fn Runner.push(mut r: Runner, from: u64, start: Val) needs { std.sys.Stdio } fails { Bad, std.sys.IoError, Gone } {
     let v = start
@@ -140,10 +210,10 @@ priv fn Runner.push(mut r: Runner, from: u64, start: Val) needs { std.sys.Stdio 
             .Expand { e } => {
                 let x = r.p.eval(mut r.h, e, v, NULL)?
                 if !(x.kind is .Arr) { fail r.h.expects("expand()", "array", x) }
+                let m = r.h.mark()
                 for i in 0..x.e.to_u64() {
-                    let m = r.h.mark()
                     r.push(k + 1, r.h.vals[x.a + i])?
-                    r.h.release(m)
+                    r.settle(m)
                     if r.closed > k { return }
                 }
                 return
@@ -180,14 +250,14 @@ priv fn Runner.push(mut r: Runner, from: u64, start: Val) needs { std.sys.Stdio 
                     }
                     let a = r.folds[s].accs[g].load(mut r.h)
                     let next = step(r.p, mut r.h, f, v, a)?
-                    r.folds[s].accs[g].save(r.h, next)
+                    r.keep(Place { fold: s, group: g }, next)
                     if !each { return }
                     let name = r.folds[s].key_data.load(mut r.h, r.folds[s].keys[g])
                     v = r.pair(name, next)
                 } else {
                     let a = r.folds[s].acc.load(mut r.h)
                     let next = step(r.p, mut r.h, f, v, a)?
-                    r.folds[s].acc.save(r.h, next)
+                    r.keep(Place { fold: s, group: NO_GROUP }, next)
                     if !each { return }
                     v = next
                 }
@@ -207,7 +277,7 @@ pub fn Runner.line(mut r: Runner, line: [u8]) needs { std.sys.Stdio } fails { Ba
     let (from, to) = strip(line)
     if from == to { return }
     let text = line[from..to]
-    r.h.release(r.base)
+    r.settle(r.base)
     let at = r.h.bytes.len()
     r.h.bytes.push_bytes(text)
     let v = r.h.decode(text, at)?
@@ -223,7 +293,7 @@ pub fn Runner.finish(mut r: Runner) needs { std.sys.Stdio } fails { Bad, std.sys
             if by {
                 let i: u64 = 0
                 while i < r.folds[s].keys.len() && r.closed <= k {
-                    r.h.release(r.base)
+                    r.settle(r.base)
                     let key = r.folds[s].key_data.load(mut r.h, r.folds[s].keys[i])
                     let value = r.folds[s].accs[i].load(mut r.h)
                     let v = r.pair(key, value)
@@ -231,7 +301,7 @@ pub fn Runner.finish(mut r: Runner) needs { std.sys.Stdio } fails { Bad, std.sys
                     i += 1
                 }
             } else {
-                r.h.release(r.base)
+                r.settle(r.base)
                 let v = r.folds[s].acc.load(mut r.h)
                 r.push(k + 1, v)?
             }

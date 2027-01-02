@@ -112,24 +112,17 @@ pub fn is_space(c: u32) -> bool {
     in_ranges(SPACE_RANGES, c)
 }
 
-/// Python's strip(): the part of s without white space at its ends.
+/// The part of s without JSON's white space at its ends: space, tab, CR, LF. Nothing else is blank, so that a line
+/// with, say, only a no-break space is refused and not skipped.
 pub fn strip(s: [u8]) -> (u64, u64) {
     let from: u64 = 0
     let to = s.len()
-    while from < to {
-        if s[from] > 0x20 && s[from] < 0x80 { break }
-        let ch = char_at(s, from)
-        if !is_space(ch.c) { break }
-        from += ch.len
-    }
-    while to > from {
-        if s[to - 1] > 0x20 && s[to - 1] < 0x80 { break }
-        let k = char_before(s, to)
-        if !is_space(char_at(s, k).c) { break }
-        to = k
-    }
+    while from < to && is_blank(s[from]) { from += 1 }
+    while to > from && is_blank(s[to - 1]) { to -= 1 }
     (from, to)
 }
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
 
 pub fn push_hex(mut out: std.bytes.Bytes, c: u32, width: u32) {
     let k = width

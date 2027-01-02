@@ -197,8 +197,17 @@ def test_own_results_come_before_the_next_file_is_opened():
         with real_popen([BINARY, ". + 1", a, b], stdout=subprocess.PIPE, bufsize=0) as p:
             try:
                 assert test_jelq._readline_with_timeout(p.stdout, 5) == b"2\n"
-                b.write_text("5\n")
-                assert p.stdout.read() == b"6\n"
+                late = time.monotonic() + 5
+                while True:  # without a reader, opening the pipe this way fails at once instead of waiting
+                    try:
+                        end = os.open(b, os.O_WRONLY | os.O_NONBLOCK)
+                        break
+                    except OSError:
+                        assert time.monotonic() < late and p.poll() is None, "the second file was never opened"
+                        time.sleep(0.01)
+                os.write(end, b"5\n")
+                os.close(end)
+                assert p.communicate(timeout=5)[0] == b"6\n"
             finally:
                 p.kill()
 
@@ -259,21 +268,45 @@ def test_own_no_total_when_memory_runs_out():
 
 
 def test_own_arguments_that_are_not_utf8():
-    for args in (
-        [b'"\xff\xc3"'],
-        [b"\xff"],
-        [b".a", b"/nope\xff"],
-        [b"--\xc3\xa9"],
-        [b'{"\xff": 1}'],
-        [b'test(., "\xff")'],
-        [b'"\xf0\x9f\x98"'],
-    ):
-        env = {"LC_ALL": "C.UTF-8", "PATH": os.environ["PATH"]}
+    env = {"LC_ALL": "C.UTF-8", "PATH": os.environ["PATH"]}
+    for args in ([b".a", b"/nope\xff"], [b"--\xc3\xa9"], [b"--\xff"]):
         p, q = (
             real_run(c + args, input=b'"a"\n', capture_output=True, check=False, env=env)
             for c in ([BINARY.encode()], [sys.executable.encode(), SCRIPT.encode()])
         )
-        assert (p.returncode, p.stdout, p.stderr) == (q.returncode, q.stdout, q.stderr), (args, p, q)
+        if args[0] != b"--\xff":
+            assert (p.returncode, p.stdout, p.stderr) == (q.returncode, q.stdout, q.stderr), (args, p, q)
+        else:
+            assert p.returncode == 2, p
+    # A program is refused like a program file is, and not run with something else in place of the byte.
+    for prog in (b'"\xff\xc3"', b"\xff", b'. == "\xe9"', b'{"\xff": 1}', b'test(., "\xff")', b'"\xf0\x9f\x98"'):
+        p = real_run([BINARY.encode(), prog], input=b'"a"\n', capture_output=True, check=False, env=env)
+        assert (p.returncode, p.stdout) == (2, b"") and b"program is not valid UTF-8 (byte " in p.stderr, (prog, p)
+
+
+def test_own_only_json_white_space_is_blank():
+    p = real_run([BINARY, "sum(.)"], input=b"1\n\n \t\r\n 2 \r\n", capture_output=True, check=False)
+    assert (p.returncode, p.stdout, p.stderr) == (0, b"3\n", b"")
+    for odd in ("\u00a0", "\f", "\v", "\u2028", "\u0085", "\x1c", "\u3000"):
+        for line in (odd, odd + "2", "2" + odd):
+            p = real_run([BINARY, "sum(.)"], input=f"1\n{line}\n".encode(), capture_output=True, check=False)
+            assert p.returncode == 1 and p.stderr.startswith(b"jelq: input line 2: invalid input"), (line, p)
+
+
+def test_own_growing_accumulators():
+    n = 200_000
+    data = b"".join(b'{"n":%d,"s":"%s"}\n' % (i, b"ab" * (i % 30)) for i in range(n))
+    for prog, want in (
+        ("acc [$acc, .] with null |> length(.)", b"2\n"),
+        ("acc {t: $acc.t + .n, l: [.s, $acc.l]} with {t: 0} |> .t", b"19999900000\n"),
+        ("acc [$acc, .] with null by .n % 3 |> map([.key, .value[1].n])", b"[0,199998]\n[1,199999]\n[2,199997]\n"),
+        ("scan [$acc, .n] with null |> map(.[1]) |> sum(.)", b"19999900000\n"),
+        ('filter(.n % 1000 == 0) |> acc $acc + .s with "" |> length(.)', b"3980\n"),
+    ):
+        t = time.perf_counter()
+        p = real_run([BINARY, prog], input=data, capture_output=True, check=False, timeout=60)
+        assert (p.returncode, p.stdout, p.stderr) == (0, want, b""), (prog, p)
+        assert time.perf_counter() - t < 10, prog
 
 
 def test_own_case_study_on_real_data():

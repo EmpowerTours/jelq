@@ -70,6 +70,18 @@ pub struct Mark {
     vals: u64
 }
 
+/// The further of two places.
+pub fn Mark.or_later(m: Mark, o: Mark) -> Mark {
+    Mark { bytes: std.num.max(m.bytes, o.bytes), limbs: std.num.max(m.limbs, o.limbs), vals: std.num.max(m.vals, o.vals) }
+}
+
+/// Bytes used on the heap since m.
+pub fn Heap.since(h: Heap, m: Mark) -> u64 {
+    h.bytes.len() - m.bytes + (h.limbs.len() - m.limbs) * 4 + (h.vals.len() - m.vals) * VAL_SIZE
+}
+
+const VAL_SIZE: u64 = std.mem.size_of<Val>()
+
 pub fn Heap.mark(h: Heap) -> Mark { Mark { bytes: h.bytes.len(), limbs: h.limbs.len(), vals: h.vals.len() } }
 
 pub fn Heap.release(mut h: Heap, m: Mark) {
@@ -108,6 +120,9 @@ pub fn Heap.close(mut h: Heap, kind: Kind, from: u64) -> Val {
 /// A value of its own, out of any record's reach.
 pub struct Kept {
     pub v: Val
+    /// A long value stays on the heap from one record to the next (see Runner.settle): v is then a place there,
+    /// and what the blob holds is old.
+    pub here: bool
     /// Empty, or the one place its text, limbs and inner values are in.
     blob: Vec<Blob>
 }
@@ -119,7 +134,7 @@ pub struct Blob {
     vals: Vec<Val>
 }
 
-pub fn Kept.new() -> Kept { Kept { v: NULL, blob: [] } }
+pub fn Kept.new() -> Kept { Kept { v: NULL, here: false, blob: [] } }
 
 priv fn inline_val(v: Val) -> bool {
     match v.kind {
@@ -132,6 +147,7 @@ priv fn inline_val(v: Val) -> bool {
 /// Copies v out of the heap.
 pub fn Kept.save(mut k: Kept, h: Heap, v: Val) {
     k.v = v
+    k.here = false
     if inline_val(v) {
         // An empty text, array or object keeps no place in a heap that will have moved on.
         if !(v.kind is .Num) && !(v.kind is .Bool) { k.v.a = 0 }
@@ -139,6 +155,12 @@ pub fn Kept.save(mut k: Kept, h: Heap, v: Val) {
     }
     if k.blob.len() == 0 { k.blob.push(Blob.new()) }
     k.v = fill(mut k.blob[0], h, v)
+}
+
+/// Bytes that the value takes outside the heap.
+pub fn Kept.size(k: Kept) -> u64 {
+    if inline_val(k.v) { return 0 }
+    k.blob[0].bytes.len() + k.blob[0].limbs.len() * 4 + k.blob[0].vals.len() * VAL_SIZE
 }
 
 priv fn fill(mut out: Blob, h: Heap, v: Val) -> Val {
@@ -184,8 +206,9 @@ priv fn save_one(mut b: Blob, h: Heap, v: Val) -> Val {
     r
 }
 
-/// Puts the value back on the heap.
+/// The value on the heap: put back there, unless it never left.
 pub fn Kept.load(k: Kept, mut h: Heap) -> Val {
+    if k.here { return k.v }
     if !inline_val(k.v) {
         let blob = k.blob[0]
         let bytes = h.bytes.len()

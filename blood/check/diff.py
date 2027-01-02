@@ -75,6 +75,11 @@ def verdict(a, b, args, data):
         return "known"
     if b"is not supported by this version" in b[1] and b[2] == 2:
         return "known"
+    # jelq.py 0.3.0 takes any white space of Unicode for a blank; the Blood version only JSON's own.
+    if b[2] == 1 and a[0].startswith(b[0]) and (m := re.match(rb"jelq: input line (\d+): invalid input", b[1])):
+        line = data.split(b"\n")[int(m[1]) - 1].decode("utf-8", "replace").strip(" \t\r")
+        if line != line.strip():
+            return "known"
     # A slip in Python's own re: a search that starts with (?a:\\W) or the like looks for its first character
     # without the "a". re.match gets it right, and so must the Blood version.
     if a[2] == b[2] == 0 and not b[1] and b[0] == by_match(args[-1], data):
@@ -88,7 +93,7 @@ def by_match(program, data):
     if not m:
         return None
     p = re.compile(json.loads(m[1]))
-    texts = [json.loads(line) for line in data.decode("utf-8", "surrogatepass").split("\n")]
+    texts = [json.loads(line) for line in data.decode("utf-8", "surrogatepass").split("\n") if line.strip()]
     return b"".join(b"true\n" if any(p.match(t, i) for i in range(len(t) + 1)) else b"false\n" for t in texts)
 
 
@@ -977,6 +982,55 @@ def gen_objects(r):
     return [prog], "\n".join(lines).encode(), None
 
 
+def gen_grow(r):
+    """Accumulators that get long: the Blood version keeps those on its heap from one record to the next."""
+    step, init = r.choice(
+        [
+            ("[$acc, .]", "null"),
+            ("[., $acc]", "[]"),
+            ("[$acc, .s, .n]", '"s"'),
+            ("$acc + str(.n)", '""'),
+            ("$acc + .s", '"é"'),
+            ("upper($acc + .s)", '"x"'),
+            ("{a: $acc, b: .n}", "{}"),
+            ("[$acc[1], .s + .s, [$acc]]", "null"),
+            ("{k: [$acc], n: .n * .n}", "0"),
+            ("if .n % 7 == 0 then null else [$acc, .s, .n]", "null"),
+            ("if .n < 5 then .s else [$acc, [.n, [.s]]]", "0"),
+            ("$acc * 1000000007 + .n", "12345678901234567890123"),
+        ]
+    )
+    fold = r.choice(["acc", "acc", "scan"])
+    n = r.choice([5, 40, 300, 900]) if fold == "acc" else r.choice([5, 40, 150])
+    lines = []
+    for _ in range(n):
+        key = r.choice(["1", "1.0", '"1"', "null", "[1,2]", '"é"', str(r.randrange(30))])
+        text = json.dumps(r.choice("abcé😀") * r.choice([0, 1, 3, 50, 200]), ensure_ascii=r.random() < 0.5)
+        lines.append(f'{{"n":{r.randrange(10 ** r.randint(1, 40))},"s":{text},"k":{key}}}')
+    if r.random() < 0.1:
+        lines.insert(r.randrange(n), r.choice(['{"n":', "5", '{"n":1,"s":2,"k":3}']))
+    before = ""
+    if r.random() < 0.35:
+        k = r.choice([1, 7, 50])
+        lines = ["[" + ",".join(lines[i : i + k]) + "]" for i in range(0, n, k)]
+        before = "expand(.) |> "
+    before += r.choice(["", "", "", "filter(.n % 2 == 0) |> ", "take(100) |> "])
+    by = r.choice(["", " by .k", " by .n % 3", " by [.k, .n % 2]"])
+    after = r.choice(
+        [
+            "",
+            "",
+            " |> map(type(.))",
+            " |> count",
+            " |> expand([., 1, .])",
+            " |> expand([., .]) |> acc [$acc, .] with 0",
+            " |> take(3)",
+            " |> scan [$acc, type(.)] with null by type(.) |> count",
+        ]
+    )
+    return [f"{before}{fold} {step} with {init}{by}{after}"], "\n".join(lines).encode(), None
+
+
 KINDS = {
     "fuzz": gen_fuzz,
     "arith": gen_arith,
@@ -991,6 +1045,7 @@ KINDS = {
     "loops": gen_loops,
     "nest": gen_nest,
     "sets": gen_sets,
+    "grow": gen_grow,
 }
 
 
